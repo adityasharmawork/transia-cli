@@ -34,15 +34,28 @@ describe("mergeCatalogs", () => {
     expect(merged.get("es")!.greeting).toBe("auto");
   });
 
-  it("keeps an orphan key by default and removes it only when prune is set", () => {
-    const existing = cat({ es: { a: "A", orphan: "O" } });
-    const generated = cat({ es: { a: "A" } });
+  it("keeps a stale Transia key by default; prune removes it only when its source is gone", () => {
+    const live = "hello_abc123";
+    const stale = "old_text_def456";
+    const existing = cat({ es: { [live]: "Hola", [stale]: "Viejo", Nav: "hand-written" } });
+    const generated = cat({ es: {} }); // e.g. a failed run produced nothing
 
     const kept = mergeCatalogs(existing, generated, { force: false, prune: false });
-    expect(kept.get("es")).toHaveProperty("orphan", "O");
+    expect(kept.get("es")).toHaveProperty(stale, "Viejo");
 
-    const pruned = mergeCatalogs(existing, generated, { force: false, prune: true });
-    expect(pruned.get("es")).not.toHaveProperty("orphan");
-    expect(pruned.get("es")).toHaveProperty("a", "A");
+    const pruned = mergeCatalogs(existing, generated, {
+      force: false,
+      prune: true,
+      liveKeys: new Set([live]),
+    });
+    expect(pruned.get("es")).not.toHaveProperty(stale);
+    expect(pruned.get("es")).toHaveProperty(live, "Hola"); // live, though not generated this run
+    expect(pruned.get("es")).toHaveProperty("Nav", "hand-written"); // never prune hand keys
+  });
+
+  it("prune without a live set is a no-op (safe default)", () => {
+    const existing = cat({ es: { old_text_def456: "Viejo" } });
+    const pruned = mergeCatalogs(existing, cat({ es: {} }), { force: false, prune: true });
+    expect(pruned.get("es")).toHaveProperty("old_text_def456");
   });
 });

@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import type { TransiaState, TransiaConfig } from "../state/schema.js";
 import { generateKey } from "../utils/crypto.js";
-import { readCatalogs } from "./reader.js";
+import { readCatalogFiles } from "./reader.js";
 import { mergeCatalogs, type MergeOptions } from "./merge.js";
 import { writeOutputFiles } from "./writer.js";
 
@@ -78,23 +78,114 @@ export function generateOutputFiles(
  * a fresh clone, a partial failure, and a hand edit all non-destructive:
  * committed locale files are the source of truth.
  */
+export interface WriteMergedOptions extends Omit<MergeOptions, "liveKeys"> {
+  /**
+   * Every string extracted from source on THIS run (hash → original). It seeds
+   * the source catalog (so it mirrors the source even if no translation landed)
+   * and defines which Transia keys are still live for `prune`.
+   */
+  live?: Map<string, string>;
+}
+
 export function writeMergedCatalogs(
   projectRoot: string,
   state: TransiaState,
   config: TransiaConfig,
   locales: string[],
-  opts: MergeOptions,
+  opts: WriteMergedOptions,
 ): number {
+  const format = config.output.format;
   const outputPath = resolve(projectRoot, config.output.path);
   const allLocales = [config.sourceLocale, ...locales];
 
-  const existing = readCatalogs(outputPath, config.output.format, allLocales);
+  const files = readCatalogFiles(outputPath, format, allLocales);
+  const existing = new Map([...files].map(([l, f]) => [l, f.flat]));
   const generated = buildCatalogs(state, locales, config.sourceLocale);
-  const merged = mergeCatalogs(existing, generated, opts);
 
-  const files = serializeCatalogs(merged, outputPath, config.output.format);
-  writeOutputFiles(files);
-  return files.length;
+  let liveKeys: Set<string> | undefined;
+  if (opts.live) {
+    liveKeys = new Set();
+    const source = generated.get(config.sourceLocale)!;
+    for (const [hash, original] of opts.live) {
+      const key = generateKey(original, hash);
+      liveKeys.add(key);
+      source[key] = original;
+    }
+  }
+
+  const merged = mergeCatalogs(existing, generated, {
+    force: opts.force,
+    prune: opts.prune,
+    liveKeys,
+  });
+
+  const out: OutputFile[] = [];
+  for (const locale of allLocales) {
+    const before = existing.get(locale) ?? {};
+    const after = merged.get(locale) ?? {};
+    // Start from the file as written and apply ONLY Transia's changes, so nested
+    // namespaces, numbers, arrays and untouched values survive verbatim (BT-1/BT-9).
+    const tree = structuredClone(files.get(locale)?.raw ?? {});
+    for (const [key, value] of Object.entries(after)) {
+      if (before[key] !== value) {
+        setEntry(tree, key, format === "i18next" ? toI18nextInterp(value) : value, format);
+      }
+    }
+    for (const key of Object.keys(before)) {
+      if (!(key in after)) deleteEntry(tree, key, format);
+    }
+    out.push({
+      path:
+        format === "next-intl"
+          ? resolve(outputPath, `${locale}.json`)
+          : resolve(outputPath, locale, "translation.json"),
+      content: JSON.stringify(sortTopLevel(tree), null, 2) + "\n",
+    });
+  }
+
+  writeOutputFiles(out);
+  return out.length;
+}
+
+/** next-intl keys are top-level; i18next keys are dot paths into nested objects. */
+function setEntry(
+  tree: Record<string, unknown>,
+  key: string,
+  value: string,
+  format: OutputFormat,
+): void {
+  if (format === "next-intl") {
+    tree[key] = value;
+    return;
+  }
+  const parts = key.split(".");
+  let node = tree;
+  for (const part of parts.slice(0, -1)) {
+    if (!node[part] || typeof node[part] !== "object" || Array.isArray(node[part])) node[part] = {};
+    node = node[part] as Record<string, unknown>;
+  }
+  node[parts[parts.length - 1]] = value;
+}
+
+function deleteEntry(tree: Record<string, unknown>, key: string, format: OutputFormat): void {
+  if (format === "next-intl") {
+    delete tree[key];
+    return;
+  }
+  const parts = key.split(".");
+  let node: unknown = tree;
+  for (const part of parts.slice(0, -1)) {
+    if (!node || typeof node !== "object") return;
+    node = (node as Record<string, unknown>)[part];
+  }
+  if (node && typeof node === "object") delete (node as Record<string, unknown>)[parts[parts.length - 1]];
+}
+
+/** Deterministic output: sort top-level keys; nested objects keep the author's order. */
+function sortTopLevel(tree: Record<string, unknown>): Record<string, unknown> {
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(tree).sort()) sorted[key] = tree[key];
+  return sorted;
 }
 
 /**

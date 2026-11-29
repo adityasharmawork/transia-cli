@@ -21,3 +21,12 @@ export function generateKey(original: string, hash: string): string {
     .slice(0, 50);
   return base ? `${base}_${hash.slice(0, 6)}` : hash.slice(0, 16);
 }
+
+/**
+ * True if `key` has the shape {@link generateKey} produces (`slug_` + 6 hex, or
+ * 16 hex). Used to scope destructive operations (`--prune`) to keys Transia
+ * manages, so hand-written keys (`Nav`, `count`, `welcome_back`) are never removed.
+ */
+export function isGeneratedKey(key: string): boolean {
+  return /^[a-z0-9_]{0,50}_[0-9a-f]{6}$/.test(key) || /^[0-9a-f]{16}$/.test(key);
+}

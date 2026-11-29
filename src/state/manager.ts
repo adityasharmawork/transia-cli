@@ -159,6 +159,22 @@ export function detectDelta(
   return { newStrings, unchangedHashes, removedHashes };
 }
 
+/**
+ * `--prune`: drop state entries for strings no longer in source (audit BT-4 —
+ * `removedHashes` was computed but never used, so stale strings lived forever in
+ * state and kept their catalog keys alive). Returns how many were removed.
+ */
+export function pruneRemovedStrings(state: TransiaState, liveHashes: Set<string>): number {
+  let removed = 0;
+  for (const hash of Object.keys(state.strings)) {
+    if (!liveHashes.has(hash)) {
+      delete state.strings[hash];
+      removed++;
+    }
+  }
+  return removed;
+}
+
 export function mergeTranslations(
   state: TransiaState,
   hash: string,

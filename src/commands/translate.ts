@@ -9,6 +9,7 @@ import {
   loadState,
   saveState,
   detectDelta,
+  pruneRemovedStrings,
   mergeTranslations,
   type ExtractedString as StateExtractedString,
 } from "../state/manager.js";
@@ -141,6 +142,14 @@ export async function translateCommand(
 
     const delta = detectDelta(allExtracted, state);
 
+    // Every string in source on THIS run: seeds the source catalog and scopes
+    // --prune to Transia keys whose source string is gone (audit BT-3/BT-4).
+    const live = new Map([...allExtracted].map(([hash, s]) => [hash, s.original]));
+    if (options.prune) {
+      const removed = pruneRemovedStrings(state, new Set(allExtracted.keys()));
+      if (removed > 0) logger.info(`Pruned ${removed} string(s) no longer in source.`);
+    }
+
     const stringsToTranslate = new Map([...delta.newStrings]);
 
     // For each target locale, also check for missing translations
@@ -162,6 +171,7 @@ export async function translateCommand(
       const written = writeMergedCatalogs(projectRoot, state, config, targetLocales, {
         force: !!options.force,
         prune: !!options.prune,
+        live,
       });
       logger.info(
         chalk.green(
@@ -321,6 +331,7 @@ export async function translateCommand(
     const written = writeMergedCatalogs(projectRoot, state, config, targetLocales, {
       force: !!options.force,
       prune: !!options.prune,
+      live,
     });
 
     outputSpinner.succeed(
