@@ -26,6 +26,12 @@ export interface HookPlan {
   tNameByComponent: Map<string, string>;
   /** componentPath -> reason; apply must NOT wrap sites in these components. */
   skippedComponents: Map<string, string>;
+  /**
+   * componentPath -> [start, end) of its parameter list. A site there (a default
+   * value) is evaluated before the body, so a body-scoped hook can't reach it —
+   * apply must skip it (R3 re-review).
+   */
+  paramSpanByComponent: Map<string, [number, number]>;
 }
 
 function parseSource(source: string) {
@@ -86,12 +92,16 @@ function existingRootHook(
     if (stmt.type !== "VariableDeclaration") continue;
     for (const d of stmt.declarations) {
       let init = d.init;
-      if (init?.type === "AwaitExpression") init = init.argument;
+      const awaited = init?.type === "AwaitExpression";
+      if (awaited) init = init.argument;
       if (init?.type !== "CallExpression" || init.callee.type !== "Identifier") continue;
       // Resolve the callee through the file's real next-intl / react-i18next
       // imports (aliases included) — a same-named wrapper from "@/i18n" is not ours.
       const imported = hookLocals.get(init.callee.name);
       if (!imported) continue;
+      // getTranslations() returns a Promise: reusing an un-awaited result would
+      // call a Promise (R3 re-review). The hooks are never awaited.
+      if ((imported === "getTranslations") !== awaited) continue;
       if (!isRootCall(imported, init.arguments)) continue; // namespaced → not reusable
       if (format === "next-intl" && (imported === "useTranslations" || imported === "getTranslations")) {
         if (d.id.type === "Identifier") return { name: d.id.name, end: stmt.end };
@@ -120,7 +130,11 @@ function isRootCall(imported: string, args: any[]): boolean {
   return (
     a.type === "ObjectExpression" &&
     !a.properties.some(
-      (p: any) => p.type === "SpreadElement" || (p.key?.type === "Identifier" && p.key.name === "namespace"),
+      (p: any) =>
+        p.type !== "ObjectProperty" || // spread / method → unknown → not root
+        p.computed || // { [k]: v } could be the namespace
+        ((p.key?.type === "Identifier" || p.key?.type === "StringLiteral") &&
+          (p.key.name ?? p.key.value) === "namespace"),
     )
   );
 }
@@ -217,7 +231,10 @@ export function planHooks(
       if (imported === spec.name && HOOK_MODULES[spec.module]?.includes(imported)) return { ...spec, local };
     }
     if (programScope?.hasBinding(spec.name)) {
-      return { ...spec, local: `${spec.name}${spec.module === "react-i18next" ? "I18next" : "NextIntl"}` };
+      const base = `${spec.name}${spec.module === "react-i18next" ? "I18next" : "NextIntl"}`;
+      let local = base;
+      for (let n = 2; programScope.hasBinding(local); n++) local = `${base}${n}`;
+      return { ...spec, local };
     }
     return spec;
   };
@@ -226,6 +243,7 @@ export function planHooks(
   const importSpecs: ImportSpec[] = [];
   const tNameByComponent = new Map<string, string>();
   const skippedComponents = new Map<string, string>();
+  const paramSpanByComponent = new Map<string, [number, number]>();
   const seenImport = new Set<string>();
 
   const addImport = (spec: ImportSpec) => {
@@ -246,6 +264,9 @@ export function planHooks(
     const fn = path.node;
     const isAsync = !!fn.async;
     const bodyIsBlock = fn.body?.type === "BlockStatement";
+    if (fn.params?.length > 0) {
+      paramSpanByComponent.set(key, [fn.params[0].start, fn.params[fn.params.length - 1].end]);
+    }
 
     if (format === "i18next" && isAsync) {
       skippedComponents.set(key, "async component not supported for i18next");
@@ -295,7 +316,7 @@ export function planHooks(
     addImport(spec);
   }
 
-  return { insertions, importSpecs, tNameByComponent, skippedComponents };
+  return { insertions, importSpecs, tNameByComponent, skippedComponents, paramSpanByComponent };
 }
 
 /** Leading comments that must stay first in the file (TS/ESLint/Flow/JSX pragmas). */

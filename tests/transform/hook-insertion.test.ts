@@ -261,3 +261,71 @@ export default async function Page({ params }: any) {
     expect(output).toContain(`{t("page_copy_text_`);
   });
 });
+
+describe("R3 re-review — factories are not hosts; recover main's shapes; safer reuse", () => {
+  it("#1 store / context / atom factories and connect's mapState get no hook", () => {
+    for (const src of [
+      `import { create } from "zustand";\nexport const useModal = create((set: any) => ({ open: () => set({ content: <ConfirmDialog title="Delete this item?" /> }) }));`,
+      `export const Ctx = createContext(() => <p>Context default text</p>);`,
+      `export const MessageAtom = atom(() => <p>Atom default text</p>);`,
+      `export default connect((state: any) => ({ label: <b>Mapped label text</b> }))(Comp);`,
+      `export default withAuth(async (req: any) => <p>Handler body text</p>);`,
+    ]) {
+      expect(run(src).output, src).not.toContain("useTranslations()");
+    }
+  });
+
+  it("#1 HOC components are still hosts", () => {
+    for (const src of [
+      `export const Panel = observer(() => <div>Panel title here</div>);`,
+      `export default connect(mapState)(function Inner() { return <p>Connected text here</p>; });`,
+      `export const Root = mobx.observer(() => <p>Observed text here</p>);`,
+    ]) {
+      expect(run(src).output, src).toContain("useTranslations()");
+    }
+  });
+
+  it("#2 an un-awaited getTranslations() is not reused as the translator", () => {
+    const src = `import { getTranslations } from "next-intl/server";
+export default async function Page() { const tp = getTranslations(); return <p>Welcome back friend</p>; }`;
+    const { output } = run(src);
+    expect(output).toMatch(/const t = await getTranslations\(\);/);
+    expect(output).not.toContain(`tp("welcome`);
+  });
+
+  it("#3 a string-literal or computed namespace key is not a root call", () => {
+    for (const arg of [`{ "namespace": "x" }`, `{ [k]: v }`]) {
+      const src = `import { getTranslations } from "next-intl/server";
+export default async function Page() { const tp = await getTranslations(${arg}); return <p>Some page copy</p>; }`;
+      expect(run(src).output, arg).toMatch(/const t = await getTranslations\(\);/);
+    }
+  });
+
+  it("#4 a string in a parameter default is skipped, never given a body-scoped t", () => {
+    const src = `export function Page({ label = <b>Default label text</b> }: any) { return <p>{label} Body copy here</p>; }`;
+    const { output } = run(src);
+    expect(output).toContain(`<b>Default label text</b>`);
+    expect(output).not.toContain(`<p>{label} Body copy here</p>`);
+    expect(parsesOk(output)).toBe(true);
+  });
+
+  it("#5 the hook alias avoids an existing binding of the same name", () => {
+    const src = `import { useTranslations } from "@/i18n";
+const useTranslationsNextIntl = 1;
+export function A() { const x = useTranslations("ns"); return <p>Some copy text</p>; }`;
+    expect(parsesOk(run(src).output)).toBe(true);
+  });
+
+  it("#6 shapes main translated: route component props, default-exported lowercase, CommonJS", () => {
+    for (const src of [
+      `export const Route = createFileRoute("/")({ component: () => <p>Route body text</p> });`,
+      `const page = () => <p>Lowercase page text</p>;\nexport default page;`,
+      `function page() { return <p>Declared page text</p>; }\nexport { page as default };`,
+      `module.exports = () => <p>CommonJS page text</p>;`,
+    ]) {
+      const { output, wrapped } = run(src);
+      expect(wrapped, src).toBe(1);
+      expect(output, src).toContain("useTranslations()");
+    }
+  });
+});
