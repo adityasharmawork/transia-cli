@@ -219,6 +219,34 @@ describe("apply transformSource — rich text with markup (F4)", () => {
   });
 });
 
+describe("apply transformSource — entities at text edges (audit BP-2)", () => {
+  // Babel's JSXText value is entity-DECODED, but spans are RAW source offsets:
+  // `&nbsp;` is 6 bytes in source, 1 char decoded. Trimming the decoded value and
+  // using that length as a raw offset left a stray `;` / `&` rendered in every locale.
+  it("keeps a trailing &nbsp; outside the call, with no stray ';'", () => {
+    const out = run(`function A(){ return <p>Hello world&nbsp;</p>; }`);
+    expect(out).toMatch(/<p>\{t\("[^"]+"\)\}&nbsp;<\/p>/);
+  });
+
+  it("keeps a leading &nbsp; outside the call, with no stray '&'", () => {
+    const out = run(`function A(){ return <p>&nbsp;Good morning</p>; }`);
+    expect(out).toMatch(/<p>&nbsp;\{t\("[^"]+"\)\}<\/p>/);
+  });
+
+  it("handles numeric whitespace entities and keeps inner entities in the message", () => {
+    const out = run(`function A(){ return <p>&#160;Tom &amp; Jerry&#xA0;</p>; }`);
+    expect(out).toMatch(/<p>&#160;\{t\("[^"]+"\)\}&#xA0;<\/p>/);
+  });
+
+  it("compound and rich runs trim edge entities the same way", () => {
+    const compound = run(`function A({ name }: any){ return <p>Welcome {name}, nice to see you&nbsp;</p>; }`);
+    expect(compound).toMatch(/\}\)\}&nbsp;<\/p>/);
+    const rich = run(`function A(){ return <p>Read the <a href="/d">docs</a> now&nbsp;</p>; }`);
+    expect(rich).toMatch(/\}\)\}&nbsp;<\/p>/);
+    expect(parseOk(compound) && parseOk(rich)).toBe(true);
+  });
+});
+
 describe("apply transformSource — E2-4 render positions (E2E 2026-11-29 regressions)", () => {
   // The exact shapes that made the E2E app return HTTP 500 in es/de/ja and render a
   // password field as plain text. Non-copy sites must come through byte-identical.
