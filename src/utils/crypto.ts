@@ -27,16 +27,16 @@ function keySlug(original: string): string {
 }
 
 /**
- * True if `key` is exactly what {@link generateKey} produces for `original`
- * (its slug + "_" + 6 hex, or 16 hex for a slug-less string). Precise ownership:
- * a hand-written key that merely LOOKS generated (`feedback_cafe12` →
- * "Leave feedback") is not Transia's, so `--prune` never removes it.
+ * True if `key` is exactly what Transia generates for `original` — i.e.
+ * `generateKey(original, hashString(original))`, since the recorder hashes the
+ * same text it stores as the source value. Precise ownership: a hand-written key
+ * that merely LOOKS generated (`feedback_cafe12` → "Leave feedback", or even
+ * `item_000001` → "Item") is not Transia's, so `--prune` never removes it. A key
+ * whose source text was hand-edited is no longer "owned" either — never pruned,
+ * which is the safe direction.
  */
 export function isGeneratedKeyFor(key: string, original: string): boolean {
-  const base = keySlug(original);
-  if (!base) return /^[0-9a-f]{16}$/.test(key);
-  const suffix = key.slice(-6);
-  return /^[0-9a-f]{6}$/.test(suffix) && key === `${base}_${suffix}`;
+  return key === generateKey(original, hashString(original));
 }
 
 /**

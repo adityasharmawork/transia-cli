@@ -14,6 +14,7 @@ import {
   type ExtractedString as StateExtractedString,
 } from "../state/manager.js";
 import { extractStringsFromSource } from "../parser/extractor.js";
+import { scanReferencedKeys } from "../parser/referenced-keys.js";
 import { createProvider } from "../ai/provider.js";
 import type { AIProvider, TranslationRequest } from "../ai/provider.js";
 import { writeMergedCatalogs } from "../output/formats.js";
@@ -93,10 +94,8 @@ export async function translateCommand(
     const extractSpinner = ora("Extracting translatable strings...").start();
 
     const allExtracted = new Map<string, StateExtractedString>();
-    // Keys still referenced as t("key") calls (e.g. already-applied strings):
-    // not extracted any more, but live — --prune must keep them.
-    const referencedKeys = new Set<string>();
     let parseErrors = 0;
+    const parseErrorMessages: string[] = [];
 
     for (const file of uniqueFiles) {
       const source = readFileSync(file, "utf-8");
@@ -110,12 +109,12 @@ export async function translateCommand(
           richText: nextIntl, // rich text + ICU plurals are next-intl only
           plural: nextIntl,
           includeAttributes: config.apply?.includeAttributes ?? [],
-          referencedKeys,
         },
       );
 
       if (result.errors.length > 0) {
         parseErrors += result.errors.length;
+        parseErrorMessages.push(...result.errors);
       }
 
       for (const str of result.strings) {
@@ -154,9 +153,14 @@ export async function translateCommand(
     const prune = !!options.prune && parseErrors === 0;
     if (options.prune && !prune) {
       logger.warn(
-        `--prune skipped: ${parseErrors} file(s) could not be parsed, so their strings can't be told apart from removed ones. Fix the parse errors and re-run.`,
+        `--prune skipped: ${parseErrors} file(s) could not be parsed, so their strings can't be told apart from removed ones. Fix the parse errors and re-run:\n  ` +
+          parseErrorMessages.slice(0, 5).join("\n  "),
       );
     }
+    // Keys still referenced ANYWHERE in the project's code (applied t("key")
+    // calls, key arrays, custom hooks in .ts files outside include, …): not
+    // extracted, but live — --prune must keep them (R2a re-review).
+    const referencedKeys = prune ? await scanReferencedKeys(projectRoot) : new Set<string>();
     // Drop removed strings from state only AFTER the catalogs were written, so
     // an aborted run can't persist a pruned state without the matching catalogs.
     const pruneStateAndSave = (): void => {

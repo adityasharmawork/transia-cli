@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { writeMergedCatalogs } from "../../src/output/formats";
-import { generateKey } from "../../src/utils/crypto";
+import { generateKey, hashString } from "../../src/utils/crypto";
 import { pruneRemovedStrings } from "../../src/state/manager";
 import type { TransiaConfig, TransiaState } from "../../src/state/schema";
 
@@ -13,7 +13,8 @@ import type { TransiaConfig, TransiaState } from "../../src/state/schema";
 const HASH = "deadbeefcafe";
 const ORIGINAL = "Hello there";
 const KEY = generateKey(ORIGINAL, HASH);
-const STALE_KEY = generateKey("Old headline text", "0123456789ab");
+// A real Transia key: the hash is hashString(text), as the recorder computes it.
+const STALE_KEY = generateKey("Old headline text", hashString("Old headline text"));
 
 const config = (format: "next-intl" | "i18next" = "next-intl"): TransiaConfig => ({
   version: 2,
@@ -182,11 +183,21 @@ describe("R2a review — prune after apply, ownership, odd catalogs", () => {
   });
 
   it("prune never removes a hand-written key that merely looks generated (feedback_cafe12)", () => {
-    put("en", { feedback_cafe12: "Leave feedback", theme_bg_ffffff: "White", [STALE_KEY]: "Old headline text" });
+    // item_000001 / button_facade: the slug even matches the text, but the 6-hex
+    // suffix isn't the text's hash — still hand-written.
+    put("en", {
+      feedback_cafe12: "Leave feedback",
+      theme_bg_ffffff: "White",
+      item_000001: "Item",
+      button_facade: "Button",
+      [STALE_KEY]: "Old headline text",
+    });
     writeMergedCatalogs(root, state(), config(), ["es"], { force: false, prune: true, live });
     const en = read("en");
     expect(en.feedback_cafe12).toBe("Leave feedback");
     expect(en.theme_bg_ffffff).toBe("White");
+    expect(en.item_000001).toBe("Item");
+    expect(en.button_facade).toBe("Button");
     expect(en).not.toHaveProperty(STALE_KEY); // genuinely Transia's (slug matches its text)
   });
 
