@@ -118,6 +118,16 @@ transia status
 | `exclude` | Glob patterns for files to skip |
 | `output.format` | `"next-intl"` (flat JSON) or `"i18next"` (namespaced JSON) |
 | `output.path` | Output directory for generated locale files |
+| `apply.includeAttributes` | Extra JSX attributes/props that carry copy (e.g. `["blurb"]`), on top of the built-in list |
+| `apply.excludeAttributes` | Attributes never to translate (wins over `includeAttributes`) |
+
+### What gets translated
+
+- **Text between tags** — `<p>Welcome back</p>`, including joined sentences with `{name}` placeholders and inline markup.
+- **Strings that render** inside `{…}` — `{ok ? "Saved" : "Not saved"}`, `{user.name ?? "Guest"}`, `` {`Hi ${name}`} ``.
+- **Copy attributes only** (an allow-list, the same approach as other i18n compilers): `alt`, `title`, `placeholder`, `label`, `aria-label` (and the other text `aria-*`), plus common component copy props `description`, `tooltip`, `heading`, `subheading`, `subtitle`, `caption`, `message`, `helperText`, `emptyText`, `summary`, `content` (except on `<meta>`).
+
+Everything else is left untouched so it can never break your app in another locale: `className`, `href`, `type`, `id`, `data-*`, component props like `variant`/`size`/`side`, SVG attributes, and strings passed to functions or objects (`Intl.NumberFormat("en-US", { style: "currency" })`, `cn("…")`, existing `t("key")` calls). If one of your own components takes copy in another prop, add it to `apply.includeAttributes`.
 
 ## CLI Commands
 
