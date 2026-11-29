@@ -458,22 +458,88 @@ function isComponentWrapper(callee: any): boolean {
   );
 }
 
+const isHostName = (name: string | undefined): boolean =>
+  !!name && (/^[A-Z]/.test(name) || /^use[A-Z0-9]/.test(name));
+
+const CAST_WRAPPERS = new Set([
+  "TSAsExpression",
+  "TSSatisfiesExpression",
+  "TSNonNullExpression",
+  "TSTypeAssertion",
+  "ParenthesizedExpression",
+]);
+
+/** `const page: React.FC = …` / `FC<P>` / `FunctionComponent` — typed as a component. */
+function hasComponentType(id: any): boolean {
+  const t = id?.typeAnnotation?.typeAnnotation;
+  if (t?.type !== "TSTypeReference") return false;
+  const n = t.typeName;
+  const name = n?.type === "Identifier" ? n.name : n?.type === "TSQualifiedName" ? n.right?.name : undefined;
+  return name === "FC" || name === "FunctionComponent" || name === "VFC";
+}
+
+/** Does this binding position (declarator / assignment / export) name a component? */
+function ownerIsHost(owner: any, valueNode: any): boolean {
+  if (!owner) return false;
+  if (owner.type === "ExportDefaultDeclaration") return true;
+  if (owner.type === "VariableDeclarator" && owner.init === valueNode) {
+    return owner.id?.type === "Identifier" && (isHostName(owner.id.name) || hasComponentType(owner.id));
+  }
+  if (owner.type === "AssignmentExpression" && owner.right === valueNode) {
+    const left = owner.left;
+    if (left.type === "Identifier") return isHostName(left.name);
+    // Compound component: `Card.Header = () => …`
+    return left.type === "MemberExpression" && !left.computed && left.property?.type === "Identifier" && /^[A-Z]/.test(left.property.name);
+  }
+  return false;
+}
+
 /**
- * Can this function host a hook? A component (PascalCase name), a custom hook
- * (`useX`), the function passed to forwardRef/memo, or a default export.
+ * Can this function host a hook (Rules of Hooks)? Only in a DECLARATION-LIKE
+ * position: a declared component / custom hook (`function Card`, `function
+ * useX`), a function bound to a PascalCase name or `: React.FC`, a default
+ * export, a compound member (`Card.Header = …`), or the first argument of a call
+ * chain ending in one of those — any HOC (`observer(…)`, `connect(m)(…)`,
+ * `withRouter(…)`, `memo(forwardRef(…))`), through `as`/`satisfies` casts. A
+ * function passed to an ordinary call (`items.map(function Item(){})`) or to a
+ * hook (`useCallback(…)`) is NOT a host even if it is named — that would put a
+ * hook in a loop / callback.
  */
 function isHookHost(fnPath: any): boolean {
   const node = fnPath.node;
-  const parent = fnPath.parentPath?.node;
-  if (parent?.type === "CallExpression" && parent.arguments[0] === node && isComponentWrapper(parent.callee)) {
-    return true;
+  if (node.type === "FunctionDeclaration") {
+    return isHostName(node.id?.name) || fnPath.parentPath?.node?.type === "ExportDefaultDeclaration";
   }
-  if (parent?.type === "ExportDefaultDeclaration") return true;
-  let name: string | undefined = node.id?.name;
-  if (!name && parent?.type === "VariableDeclarator" && parent.id?.type === "Identifier") {
-    name = parent.id.name;
+  // Climb through casts / parens to the value's real position.
+  let valuePath = fnPath;
+  let parent = fnPath.parentPath;
+  while (parent && CAST_WRAPPERS.has(parent.node.type)) {
+    valuePath = parent;
+    parent = parent.parentPath;
   }
-  return !!name && (/^[A-Z]/.test(name) || /^use[A-Z0-9]/.test(name));
+  if (!parent) return false;
+  if (ownerIsHost(parent.node, valuePath.node)) return true;
+
+  if (parent.node.type === "CallExpression" && parent.node.arguments[0] === valuePath.node) {
+    const callee = parent.node.callee;
+    if (isComponentWrapper(callee)) return true;
+    // A hook call (useCallback/useMemo/…) or an ordinary call: walk the HOC chain
+    // `hoc(a)(fn)` / `hoc(fn)` / `memo(hoc(fn))` up to where its value is bound.
+    if (callee?.type === "Identifier" && /^use[A-Z0-9]/.test(callee.name)) return false;
+    if (callee?.type === "MemberExpression") return false; // items.map(fn), arr.forEach(fn)
+    let chain = parent;
+    while (
+      chain.parentPath &&
+      ((chain.parentPath.node.type === "CallExpression" &&
+        (chain.parentPath.node.callee === chain.node || chain.parentPath.node.arguments[0] === chain.node)) ||
+        CAST_WRAPPERS.has(chain.parentPath.node.type))
+    ) {
+      chain = chain.parentPath;
+    }
+    const owner = chain.parentPath?.node;
+    return ownerIsHost(owner, chain.node);
+  }
+  return false;
 }
 
 /**

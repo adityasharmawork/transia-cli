@@ -13,6 +13,8 @@ export interface HookInsertion {
 export interface ImportSpec {
   module: string;
   name: string;
+  /** Local alias when `name` is already bound to something else in the file. */
+  local?: string;
 }
 
 export interface HookPlan {
@@ -75,22 +77,29 @@ function bindingCount(fnPath: any, name: string): number {
  * keys, so `tNav("key")` would look up `nav.key`. Detected from the AST — a
  * mention in a comment or a nested function doesn't count (audit BA-2).
  */
-function existingRootHook(fn: any, format: HookFormat): string | null {
+function existingRootHook(
+  fn: any,
+  format: HookFormat,
+  hookLocals: Map<string, string>,
+): { name: string; end: number } | null {
   for (const stmt of fn.body?.body ?? []) {
     if (stmt.type !== "VariableDeclaration") continue;
     for (const d of stmt.declarations) {
       let init = d.init;
       if (init?.type === "AwaitExpression") init = init.argument;
       if (init?.type !== "CallExpression" || init.callee.type !== "Identifier") continue;
-      if (init.arguments.length !== 0) continue; // namespaced → not reusable
-      const callee = init.callee.name;
-      if (format === "next-intl" && (callee === "useTranslations" || callee === "getTranslations")) {
-        if (d.id.type === "Identifier") return d.id.name;
+      // Resolve the callee through the file's real next-intl / react-i18next
+      // imports (aliases included) — a same-named wrapper from "@/i18n" is not ours.
+      const imported = hookLocals.get(init.callee.name);
+      if (!imported) continue;
+      if (!isRootCall(imported, init.arguments)) continue; // namespaced → not reusable
+      if (format === "next-intl" && (imported === "useTranslations" || imported === "getTranslations")) {
+        if (d.id.type === "Identifier") return { name: d.id.name, end: stmt.end };
       }
-      if (format === "i18next" && callee === "useTranslation" && d.id.type === "ObjectPattern") {
+      if (format === "i18next" && imported === "useTranslation" && d.id.type === "ObjectPattern") {
         for (const p of d.id.properties) {
           if (p.type === "ObjectProperty" && !p.computed && p.key.type === "Identifier" && p.key.name === "t") {
-            if (p.value.type === "Identifier") return p.value.name;
+            if (p.value.type === "Identifier") return { name: p.value.name, end: stmt.end };
           }
         }
       }
@@ -99,14 +108,53 @@ function existingRootHook(fn: any, format: HookFormat): string | null {
   return null;
 }
 
-function hookText(format: HookFormat, isAsync: boolean, tName: string): string {
+/**
+ * A ROOT translator call: no namespace. `getTranslations({ locale })` (an
+ * options object without `namespace`) is root too — and must be reused, since a
+ * fresh `getTranslations()` would drop the explicit locale (R3 review).
+ */
+function isRootCall(imported: string, args: any[]): boolean {
+  if (args.length === 0) return true;
+  if (imported !== "getTranslations" || args.length !== 1) return false;
+  const a = args[0];
+  return (
+    a.type === "ObjectExpression" &&
+    !a.properties.some(
+      (p: any) => p.type === "SpreadElement" || (p.key?.type === "Identifier" && p.key.name === "namespace"),
+    )
+  );
+}
+
+const HOOK_MODULES: Record<string, string[]> = {
+  "next-intl": ["useTranslations"],
+  "next-intl/server": ["getTranslations"],
+  "react-i18next": ["useTranslation"],
+};
+
+/** local name -> imported hook name, for VALUE imports of the translator hooks. */
+function collectHookLocals(ast: any): Map<string, string> {
+  const locals = new Map<string, string>();
+  for (const node of ast.program.body) {
+    if (node.type !== "ImportDeclaration" || node.importKind === "type") continue;
+    const names = HOOK_MODULES[node.source.value];
+    if (!names) continue;
+    for (const spec of node.specifiers) {
+      if (spec.type !== "ImportSpecifier" || spec.importKind === "type") continue;
+      const imported = spec.imported?.name ?? spec.imported?.value;
+      if (names.includes(imported)) locals.set(spec.local.name, imported);
+    }
+  }
+  return locals;
+}
+
+function hookText(format: HookFormat, isAsync: boolean, tName: string, callee: string): string {
   if (format === "next-intl") {
-    const call = isAsync ? "await getTranslations()" : "useTranslations()";
+    const call = isAsync ? `await ${callee}()` : `${callee}()`;
     return `const ${tName} = ${call};`;
   }
   return tName === "t"
-    ? `const { t } = useTranslation();`
-    : `const { t: ${tName} } = useTranslation();`;
+    ? `const { t } = ${callee}();`
+    : `const { t: ${tName} } = ${callee}();`;
 }
 
 function importSpecFor(format: HookFormat, isAsync: boolean): ImportSpec {
@@ -142,17 +190,37 @@ export function planHooks(
   source: string,
   componentStarts: string[],
   format: HookFormat,
+  /** componentPath -> offset of its first wrapped site (TDZ-safe reuse). */
+  firstSiteByComponent: Map<string, number> = new Map(),
 ): HookPlan {
   const ast = parseSource(source);
   const eol = detectEol(source);
   const starts = new Set(componentStarts.map((s) => Number(s)));
   const pathByStart = new Map<number, any>();
+  let programScope: any = null;
 
   traverse(ast, {
+    Program(path: any) {
+      programScope = path.scope;
+    },
     "FunctionDeclaration|FunctionExpression|ArrowFunctionExpression"(path: any) {
       if (starts.has(path.node.start)) pathByStart.set(path.node.start, path);
     },
   });
+
+  const hookLocals = collectHookLocals(ast);
+  // The name to CALL for each hook: the file's own value import of it if there
+  // is one, else the plain name — or an alias when that name is already bound
+  // to something else (e.g. a wrapper imported from "@/i18n") (R3 review).
+  const calleeFor = (spec: ImportSpec): ImportSpec => {
+    for (const [local, imported] of hookLocals) {
+      if (imported === spec.name && HOOK_MODULES[spec.module]?.includes(imported)) return { ...spec, local };
+    }
+    if (programScope?.hasBinding(spec.name)) {
+      return { ...spec, local: `${spec.name}${spec.module === "react-i18next" ? "I18next" : "NextIntl"}` };
+    }
+    return spec;
+  };
 
   const insertions: HookInsertion[] = [];
   const importSpecs: ImportSpec[] = [];
@@ -161,7 +229,7 @@ export function planHooks(
   const seenImport = new Set<string>();
 
   const addImport = (spec: ImportSpec) => {
-    const k = `${spec.module}:${spec.name}`;
+    const k = `${spec.module}:${spec.name}:${spec.local ?? ""}`;
     if (!seenImport.has(k)) {
       seenImport.add(k);
       importSpecs.push(spec);
@@ -187,9 +255,12 @@ export function planHooks(
     // Reuse an existing, unshadowed root hook (also what makes re-applying an
     // i18next component idempotent instead of redeclaring `{ t }` — BA-4).
     if (bodyIsBlock) {
-      const existing = existingRootHook(fn, format);
-      if (existing && bindingCount(path, existing) === 1) {
-        tNameByComponent.set(key, existing);
+      const existing = existingRootHook(fn, format, hookLocals);
+      const firstSite = firstSiteByComponent.get(key) ?? Infinity;
+      // Reuse only if declared BEFORE every site — else t("…") would run in the
+      // binding's temporal dead zone (ReferenceError) (R3 review).
+      if (existing && existing.end <= firstSite && bindingCount(path, existing.name) === 1) {
+        tNameByComponent.set(key, existing.name);
         continue;
       }
     }
@@ -198,7 +269,8 @@ export function planHooks(
     let tName = "t";
     for (let n = 1; isTaken(tName); n++) tName = n === 1 ? "tTransia" : `tTransia${n}`;
     tNameByComponent.set(key, tName);
-    const hook = hookText(format, isAsync, tName);
+    const spec = calleeFor(importSpecFor(format, isAsync));
+    const hook = hookText(format, isAsync, tName, spec.local ?? spec.name);
 
     if (!bodyIsBlock) {
       if (fn.type !== "ArrowFunctionExpression") {
@@ -207,24 +279,20 @@ export function planHooks(
       }
       // Expression-bodied arrow: wrap into a block. A parenthesized body
       // (`() => (<jsx/>)`) is wrapped OUTSIDE its parens.
-      let open = fn.body.start;
-      let close = fn.body.end;
-      if (fn.body.extra?.parenthesized) {
-        open = fn.body.extra.parenStart;
-        let j = fn.body.end;
-        while (j < source.length && source[j] !== ")") j++;
-        close = j + 1;
-      }
+      // The arrow's own end is just past its body, including every wrapping
+      // paren — no fragile scan for ")" through nested parens or comments.
+      const open = fn.body.extra?.parenthesized ? fn.body.extra.parenStart : fn.body.start;
+      const close = fn.end;
       insertions.push({ pos: open, text: `{ ${hook} return ` });
       insertions.push({ pos: close, text: `; }` });
-      addImport(importSpecFor(format, isAsync));
+      addImport(spec);
       continue;
     }
 
     const directives = fn.body.directives ?? [];
     const pos = directives.length > 0 ? directives[directives.length - 1].end : fn.body.start + 1;
     insertions.push({ pos, text: `${eol}${bodyIndent(source, fn.body)}${hook}` });
-    addImport(importSpecFor(format, isAsync));
+    addImport(spec);
   }
 
   return { insertions, importSpecs, tNameByComponent, skippedComponents };
@@ -256,13 +324,11 @@ export function planImports(source: string, specs: ImportSpec[]): HookInsertion[
     if (node.type === "ImportDeclaration") {
       insertAfter = Math.max(insertAfter, node.end ?? 0);
       const mod = (node as any).source.value;
+      // A type-only import binds no value — it doesn't satisfy a hook call.
+      if ((node as any).importKind === "type") continue;
       for (const spec of (node as any).specifiers) {
-        if (
-          spec.type === "ImportSpecifier" &&
-          spec.imported?.name &&
-          spec.local?.name === spec.imported.name
-        ) {
-          existing.add(`${mod}:${spec.imported.name}`);
+        if (spec.type === "ImportSpecifier" && spec.imported?.name && spec.importKind !== "type") {
+          existing.add(`${mod}:${spec.imported.name}:${spec.local?.name}`);
         }
       }
     }
@@ -281,9 +347,11 @@ export function planImports(source: string, specs: ImportSpec[]): HookInsertion[
 
   const byModule = new Map<string, string[]>();
   for (const s of specs) {
-    if (existing.has(`${s.module}:${s.name}`)) continue;
+    const local = s.local ?? s.name;
+    if (existing.has(`${s.module}:${s.name}:${local}`)) continue;
+    const entry = local === s.name ? s.name : `${s.name} as ${local}`;
     const arr = byModule.get(s.module) ?? [];
-    if (!arr.includes(s.name)) arr.push(s.name);
+    if (!arr.includes(entry)) arr.push(entry);
     byModule.set(s.module, arr);
   }
   if (byModule.size === 0) return [];

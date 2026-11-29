@@ -156,11 +156,13 @@ describe("BA-5 the hook is inserted as a statement, never inside a string or JSX
 });
 
 describe("BA-9 imports: aliases, pragmas, shebangs, line endings", () => {
-  it("an aliased import doesn't count as importing the name the hook calls", () => {
+  it("an aliased next-intl import is called by its alias (no unbound name, no duplicate import)", () => {
     const src = `import { useTranslations as useT } from "next-intl";
 export function A() { const x = useT("nav"); return <p>Plain copy here</p>; }`;
     const { output } = run(src);
-    expect(output).toMatch(/import \{ useTranslations \} from "next-intl";/);
+    expect(output).toMatch(/const t = useT\(\);/);
+    expect((output.match(/from "next-intl"/g) ?? []).length).toBe(1);
+    expect(parsesOk(output)).toBe(true);
   });
 
   it("inserts after a leading // @ts-nocheck pragma and after a shebang", () => {
@@ -175,5 +177,87 @@ export function A() { const x = useT("nav"); return <p>Plain copy here</p>; }`;
     const src = "export function A() {\r\n  return <p>Some copy text</p>;\r\n}\r\n";
     const { output } = run(src);
     expect(output.replace(/\r\n/g, "")).not.toContain("\n");
+  });
+});
+
+describe("R3 review — host rule generalized, TDZ-safe reuse, robust wrapping", () => {
+  it("#1 hosts inside any HOC, compound members and casts get a hook", () => {
+    for (const src of [
+      `export const Panel = observer(() => <div>Panel title here</div>);`,
+      `export default connect(mapState)((p: any) => <p>Connected text here</p>);`,
+      `export default withRouter(() => <p>Routed text here</p>);`,
+      `const Card: any = {}; Card.Header = () => <h2>Card header text</h2>;`,
+      `export const Foo = ((p: any) => <div>Cast component text</div>) as React.FC;`,
+      `export const page: React.FC = () => <div>Typed page text</div>;`,
+    ]) {
+      const { output, wrapped } = run(src);
+      expect(wrapped, src).toBe(1);
+      expect(output, src).toContain("useTranslations()");
+      expect(parsesOk(output), src).toBe(true);
+    }
+  });
+
+  it("#2 a named function expression passed to .map / useCallback is not a host", () => {
+    const src = `export function List({ items }: any) {
+  const Render = useCallback(function Render() { return <b>Bold label</b>; }, []);
+  return <ul>{items.map(function Item(i: any) { return <li key={i}>Menu item</li>; })}{Render()}</ul>;
+}`;
+    const { output } = run(src);
+    expect(hookCount(output)).toBe(1);
+    expect(output).toMatch(/export function List\(\{ items \}: any\) \{\s*const t = useTranslations\(\);/);
+  });
+
+  it("#3 an existing hook declared AFTER a site is not reused (no TDZ); a fresh one goes first", () => {
+    const src = `import { useTranslations } from "next-intl";
+export function A() {
+  const el = <input placeholder="Search products" />;
+  const t = useTranslations();
+  return <div>{el}</div>;
+}`;
+    const { output } = run(src);
+    expect(output).toMatch(/export function A\(\) \{\s*const tTransia = useTranslations\(\);/);
+    expect(output).toContain(`placeholder={tTransia("search_products_`);
+  });
+
+  it("#4 a parenthesized body with nested parens or a ')' in a comment still parses", () => {
+    for (const src of [
+      `export const H = () => ((<h1>Welcome home</h1>));`,
+      `export const D = () => (\n  <div>Some body copy</div>\n  // keep (note)\n);`,
+    ]) {
+      const { output, wrapped } = run(src);
+      expect(wrapped, src).toBe(1);
+      expect(parsesOk(output), output).toBe(true);
+    }
+  });
+
+  it("#5 a type-only import doesn't count as importing the hook", () => {
+    const src = `import type { useTranslations } from "next-intl";
+export function A() { return <p>Some copy text</p>; }`;
+    const { output } = run(src);
+    // The type-only import binds the name, so the VALUE import is aliased (a second
+    // unaliased import would be a TS duplicate identifier) and the hook calls it.
+    const m = output.match(/^import \{ useTranslations as (\w+) \} from "next-intl";$/m);
+    expect(m).not.toBeNull();
+    expect(output).toContain(`const t = ${m![1]}();`);
+  });
+
+  it("#6 a local useTranslations from another module is not clobbered (aliased import)", () => {
+    const src = `import { useTranslations } from "@/i18n";
+export function A() { const x = useTranslations("ns"); return <p>Some copy text</p>; }`;
+    const { output } = run(src);
+    expect(parsesOk(output)).toBe(true);
+    expect(output).toContain(`import { useTranslations } from "@/i18n";`);
+    expect(output).toMatch(/import \{ useTranslations as (\w+) \} from "next-intl";/);
+  });
+
+  it("#7 getTranslations({ locale }) without a namespace is reused", () => {
+    const src = `import { getTranslations } from "next-intl/server";
+export default async function Page({ params }: any) {
+  const t = await getTranslations({ locale: params.locale });
+  return <p>Page copy text</p>;
+}`;
+    const { output } = run(src);
+    expect((output.match(/getTranslations\(/g) ?? []).length).toBe(1);
+    expect(output).toContain(`{t("page_copy_text_`);
   });
 });

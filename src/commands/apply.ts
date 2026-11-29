@@ -122,7 +122,15 @@ export function transformSource(
   const componentPaths = [
     ...new Set(keep.map((c) => c.componentPath).filter((p) => p !== "")),
   ];
-  const hookPlan = planHooks(source, componentPaths, opts.format);
+  // First wrapped site per component: an existing hook is reused only if it is
+  // declared before it (else t() would hit the binding's TDZ) (R3 review).
+  const firstSiteByComponent = new Map<string, number>();
+  for (const c of keep) {
+    if (c.componentPath === "") continue;
+    const prev = firstSiteByComponent.get(c.componentPath);
+    if (prev === undefined || c.start < prev) firstSiteByComponent.set(c.componentPath, c.start);
+  }
+  const hookPlan = planHooks(source, componentPaths, opts.format, firstSiteByComponent);
 
   // Drop sites whose component could not be safely wired with a hook. A site
   // with no hook host at all (module-level helper / JSX, class component) is
