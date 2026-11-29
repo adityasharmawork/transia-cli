@@ -152,3 +152,35 @@ describe("apply transformSource — compound interpolation (F5)", () => {
     expect(parseOk(out)).toBe(true);
   });
 });
+
+describe("apply transformSource — rich text with markup (F4)", () => {
+  it("wraps a sentence with links into one t.rich() call with render functions", () => {
+    const src = `function A(){ return <p>Agree to our <a href="/terms">Terms</a> and <a href="/privacy">Privacy</a>.</p>; }`;
+    const out = run(src);
+    expect(out).toContain(`.rich("`);
+    expect(out).toContain(`a: (chunks) => <a href="/terms">{chunks}</a>`);
+    expect(out).toContain(`a2: (chunks) => <a href="/privacy">{chunks}</a>`);
+    expect(out).toContain("useTranslations");
+    expect(out).not.toContain(">Terms<"); // the raw inline markup is gone from the body
+    expect(parseOk(out)).toBe(true);
+  });
+
+  it("passes interpolation values alongside the tag render functions", () => {
+    const src = `function A(){ const name='x'; return <p>Hi {name}, see <a href="/t">Terms</a></p>; }`;
+    const out = run(src);
+    expect(out).toMatch(
+      /\.rich\("[^"]+", \{ a: \(chunks\) => <a href="\/t">\{chunks\}<\/a>, name: name \}\)/,
+    );
+    expect(parseOk(out)).toBe(true);
+  });
+
+  it("is idempotent — a second apply with no source change is a no-op", () => {
+    const src = `function A(){ return <p>Read our <a href="/terms">Terms</a> today</p>; }`;
+    const first = run(src);
+    const second = transformSource(first, "T.tsx", {
+      knownHashes: knownFrom(first),
+      format: "next-intl",
+    }).output;
+    expect(second).toBe(first);
+  });
+});

@@ -4,8 +4,20 @@ import { isExcludedAttribute } from "./attributes.js";
 /** Calls whose string arguments are styling tokens, never user copy. */
 const STYLING_CALLS = new Set(["cn", "clsx", "cva", "tw", "twMerge", "cx", "styled"]);
 
-/** Calls that mean the string is already a translation key / already wrapped. */
-const TRANSLATION_CALLS = new Set(["t", "getTranslations", "useTranslations"]);
+/**
+ * Calls that mean the string is already a translation key / already wrapped.
+ * "rich" / "markup" are next-intl message METHODS (`t.rich("key", …)`): the
+ * nearest-call name for the key argument of a member call is the property, so we
+ * list the method name to keep `apply` idempotent on its own `t.rich()` output
+ * (works even when `t` was shadowed to `tTransia.rich(...)`).
+ */
+const TRANSLATION_CALLS = new Set([
+  "t",
+  "getTranslations",
+  "useTranslations",
+  "rich",
+  "markup",
+]);
 
 /**
  * Predicate/membership calls whose string argument is a sentinel compared

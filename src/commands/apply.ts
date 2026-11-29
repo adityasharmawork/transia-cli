@@ -32,18 +32,38 @@ export interface TransformResult {
   skippedComponents: string[];
 }
 
+/** `name: <expr source>` pairs for a candidate's interpolations, one per name. */
+function interpolationValueParts(c: Candidate, source: string): string[] {
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  for (const i of c.interpolations ?? []) {
+    if (seen.has(i.name)) continue; // one values key per placeholder name
+    seen.add(i.name);
+    parts.push(`${i.name}: ${source.slice(i.exprStart, i.exprEnd)}`);
+  }
+  return parts;
+}
+
 /** Build the replacement text for a single recorded site. */
 function buildReplacement(c: Candidate, tName: string, source: string): string {
   const key = generateKey(c.sanitized, c.hash);
 
-  if (c.role === "template" || c.role === "jsx-compound") {
-    const seen = new Set<string>();
+  if (c.role === "jsx-rich") {
+    // t.rich: a render function per inline markup tag, then any interpolation
+    // values. The render fn re-uses the ORIGINAL opening tag verbatim (attrs and
+    // all) and wraps the translated chunks: `a: (chunks) => <a href="/x">{chunks}</a>`.
     const parts: string[] = [];
-    for (const i of c.interpolations ?? []) {
-      if (seen.has(i.name)) continue; // one values key per placeholder name
-      seen.add(i.name);
-      parts.push(`${i.name}: ${source.slice(i.exprStart, i.exprEnd)}`);
+    for (const tag of c.richTags ?? []) {
+      parts.push(
+        `${tag.name}: (chunks) => ${source.slice(tag.openStart, tag.openEnd)}{chunks}</${tag.elementName}>`,
+      );
     }
+    parts.push(...interpolationValueParts(c, source));
+    return `{${tName}.rich("${key}", { ${parts.join(", ")} })}`;
+  }
+
+  if (c.role === "template" || c.role === "jsx-compound") {
+    const parts = interpolationValueParts(c, source);
     const callExpr =
       parts.length > 0
         ? `${tName}("${key}", { ${parts.join(", ")} })`

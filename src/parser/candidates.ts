@@ -18,7 +18,13 @@ export type CandidateRole =
   // A run of sibling JSX children — text interleaved with simple `{expr}`
   // interpolations — joined into ONE ICU message (e.g. `Welcome back, {userName}!`).
   // Carries `interpolations`; applied as `{t("key", { name: expr })}`. (F5)
-  | "jsx-compound";
+  | "jsx-compound"
+  // A run of sibling JSX children that MIXES prose with inline markup elements
+  // (e.g. `agree to our <a>Terms</a>`), joined into ONE message with ICU tag
+  // placeholders `<tag>…</tag>` (and any simple interpolations). Carries
+  // `richTags` + `interpolations`; applied via next-intl `t.rich("key", { tag:
+  // (chunks) => <el>{chunks}</el>, name: expr })`. (F4)
+  | "jsx-rich";
 
 /**
  * A single translatable site in a source file, identified by its exact byte
@@ -56,6 +62,13 @@ export interface Candidate {
   line: number;
   /** Template interpolation expressions, in order. */
   interpolations?: { name: string; exprStart: number; exprEnd: number }[];
+  /**
+   * For jsx-rich: the inline markup elements in the message, in document order
+   * (one entry per element). `name` is the (disambiguated) ICU tag placeholder;
+   * `openStart`/`openEnd` slice to the element's opening tag (`<a href="/x">`);
+   * `elementName` is the real tag for the closing tag of the render function.
+   */
+  richTags?: { name: string; openStart: number; openEnd: number; elementName: string }[];
 }
 
 const COMPARISON_OPERATORS = new Set(["==", "===", "!=", "!==", "<", ">", "<=", ">="]);
@@ -320,7 +333,12 @@ function enclosingComponentPath(path: any): string {
  */
 function cleanJsxText(value: string): string {
   const lines = value.split(/\r\n|\n|\r/);
-  let lastNonEmpty = -1;
+  // Babel initialises this to 0 (NOT -1): for an all-whitespace value (e.g. a
+  // single-space separator " " between two `{expr}` or elements) this keeps the
+  // sole line as the "last non-empty" one, so no trailing space is appended — it
+  // stays one space, the way React renders it. With -1, every surviving line gets
+  // a trailing space, silently doubling a single-space separator.
+  let lastNonEmpty = 0;
   for (let i = 0; i < lines.length; i++) {
     if (/[^ \t]/.test(lines[i])) lastNonEmpty = i;
   }
@@ -492,6 +510,168 @@ function jsxCompoundRun(node: any, source: string): CompoundRun | null {
   return { message, interpolations, start, end };
 }
 
+interface RichTag {
+  name: string; // disambiguated ICU tag placeholder (a, a2, strong, …)
+  openStart: number; // byte range of the opening tag, e.g. `<a href="/x">`
+  openEnd: number;
+  elementName: string; // the real tag name, for the render function's closing tag
+}
+
+interface RichRun {
+  message: string;
+  interpolations: NonNullable<Candidate["interpolations"]>;
+  richTags: RichTag[];
+  start: number;
+  end: number;
+}
+
+/**
+ * A "simple inline element" for rich text (PR1 scope): a non-self-closing
+ * JSXElement with a plain identifier tag (`<a>`, `<strong>`, …) whose children
+ * are PLAIN TEXT ONLY — no nested elements, no expressions — and non-empty after
+ * cleaning. Returns its tag name and cleaned inner text, or null when it is not
+ * simple (self-closing/void, member/namespaced tag, nested markup, an expression
+ * child, or empty). Anything that returns null makes the whole rich run bail, so
+ * we fall back to today's per-node behaviour with no regression. (Void elements
+ * and deeper nesting are explicit follow-ups.)
+ */
+function simpleInlineElement(node: any): { tag: string; innerText: string } | null {
+  if (node.type !== "JSXElement") return null;
+  if (node.openingElement.selfClosing) return null;
+  const nameNode = node.openingElement.name;
+  if (nameNode?.type !== "JSXIdentifier" || typeof nameNode.name !== "string") return null;
+  let innerText = "";
+  for (const child of node.children ?? []) {
+    if (child.type === "JSXText") {
+      innerText += cleanJsxText(child.value);
+      continue;
+    }
+    return null; // nested element / expression / spread → not a simple inline element
+  }
+  if (innerText.trim().length === 0) return null;
+  return { tag: nameNode.name, innerText };
+}
+
+/**
+ * If a JSX element/fragment's DIRECT children mix prose with inline markup —
+ * real text, simple `{identifier}`/`{member}` interpolations (reused from F5),
+ * and one or more SIMPLE INLINE ELEMENTS — assemble them into one ICU message
+ * with `<tag>…</tag>` placeholders and return the overwrite span plus the markup
+ * tags (for `t.rich`). Returns null (fall back, no regression) when:
+ *   - no inline element is present → compound/plain-text territory;
+ *   - no translatable direct text is present → a block wrapper; it recurses and
+ *     the inner element forms its own run;
+ *   - any child is a non-simple expression, a non-simple inline element (void,
+ *     nested markup, member tag, expression child), a fragment, or a spread.
+ */
+function jsxRichRun(node: any, source: string): RichRun | null {
+  const children: any[] = node?.children ?? [];
+  if (children.length === 0) return null;
+
+  let translatableTextCount = 0;
+  let inlineElementCount = 0;
+
+  for (const child of children) {
+    const t = child.type;
+    if (t === "JSXText") {
+      if (isTranslatableString(child.value.trim())) translatableTextCount++;
+      continue;
+    }
+    if (t === "JSXExpressionContainer") {
+      const expr = child.expression;
+      if (expr?.type === "JSXEmptyExpression") continue; // {/* comment */}
+      if (simpleInterpName(expr) === null) return null; // complex expr → bail
+      continue;
+    }
+    if (t === "JSXElement") {
+      if (simpleInlineElement(child) === null) return null; // not simple inline → bail
+      inlineElementCount++;
+      continue;
+    }
+    return null; // JSXFragment / JSXSpreadChild / etc. → bail
+  }
+
+  if (inlineElementCount === 0) return null; // no markup → not rich
+  if (translatableTextCount === 0) return null; // just tags/placeholders → leave alone
+
+  const isContent = (child: any): boolean => {
+    if (child.type === "JSXText") return child.value.trim().length > 0;
+    if (child.type === "JSXExpressionContainer")
+      return child.expression?.type !== "JSXEmptyExpression";
+    return child.type === "JSXElement";
+  };
+  const firstIdx = children.findIndex(isContent);
+  let lastIdx = -1;
+  for (let i = children.length - 1; i >= 0; i--) {
+    if (isContent(children[i])) {
+      lastIdx = i;
+      break;
+    }
+  }
+  if (firstIdx < 0 || lastIdx < firstIdx) return null;
+
+  // Span: trim only the OUTER whitespace of edge text nodes, like the compound
+  // path; an element child's content edges are its own node.start / node.end.
+  const firstChild = children[firstIdx];
+  const lastChild = children[lastIdx];
+  const start =
+    firstChild.type === "JSXText"
+      ? firstChild.start + (firstChild.value.length - firstChild.value.trimStart().length)
+      : firstChild.start;
+  const end =
+    lastChild.type === "JSXText"
+      ? lastChild.end - (lastChild.value.length - lastChild.value.trimEnd().length)
+      : lastChild.end;
+
+  // Pass 1: name the interpolations (identical expr text shares one name).
+  const raws: RawInterp[] = [];
+  for (let i = firstIdx; i <= lastIdx; i++) {
+    const child = children[i];
+    if (
+      child.type === "JSXExpressionContainer" &&
+      child.expression?.type !== "JSXEmptyExpression"
+    ) {
+      raws.push({
+        baseName: simpleInterpName(child.expression)!,
+        exprStart: child.expression.start,
+        exprEnd: child.expression.end,
+      });
+    }
+  }
+  const { names: interpNames, interpolations } = assignInterpNames(raws, source);
+
+  // Pass 2: build the message. Each inline element gets a UNIQUE tag name that
+  // also avoids the interpolation names — next-intl keys markup tags and value
+  // placeholders in the SAME object, so a shared name would clobber one.
+  const used = new Set(interpolations.map((i) => i.name));
+  const richTags: RichTag[] = [];
+  let message = "";
+  let interpK = 0;
+  for (let i = firstIdx; i <= lastIdx; i++) {
+    const child = children[i];
+    if (child.type === "JSXText") {
+      message += cleanJsxText(child.value);
+    } else if (child.type === "JSXExpressionContainer") {
+      if (child.expression?.type === "JSXEmptyExpression") continue;
+      message += `{${interpNames[interpK++]}}`;
+    } else if (child.type === "JSXElement") {
+      const simple = simpleInlineElement(child)!;
+      let tagName = simple.tag;
+      for (let n = 2; used.has(tagName); n++) tagName = `${simple.tag}${n}`;
+      used.add(tagName);
+      richTags.push({
+        name: tagName,
+        openStart: child.openingElement.start,
+        openEnd: child.openingElement.end,
+        elementName: simple.tag,
+      });
+      message += `<${tagName}>${simple.innerText}</${tagName}>`;
+    }
+  }
+
+  return { message, interpolations, richTags, start, end };
+}
+
 /**
  * The byte region BETWEEN an element/fragment's tags — everything a run owns.
  * A run's overwrite span is narrower (it trims outer whitespace), but suppression
@@ -547,6 +727,7 @@ export function recordCandidates(source: string, filePath: string): Candidate[] 
       attribute?: string;
       attrExpressionContainer?: boolean;
       interpolations?: Candidate["interpolations"];
+      richTags?: Candidate["richTags"];
     } = {},
   ): void {
     const trimmed = rawValue.trim();
@@ -574,6 +755,7 @@ export function recordCandidates(source: string, filePath: string): Candidate[] 
       context: resolveExplicitContext(line, column, contextComments),
       line,
       interpolations: extra.interpolations,
+      richTags: extra.richTags,
     });
   }
 
@@ -583,14 +765,24 @@ export function recordCandidates(source: string, filePath: string): Candidate[] 
   // are suppressed. A run inside an already-claimed region is skipped.
   function recordRunVisitor(path: any): void {
     if (isConsumed(path.node)) return;
+    // Claim the region whenever a run FORMS (even if the message turns out not to
+    // be translatable), matching the old guard: the leaves it spans belong to the
+    // run and must not be recorded separately either way. Compound (no markup)
+    // and rich (with markup) are mutually exclusive by the element-child test.
     const compound = jsxCompoundRun(path.node, source);
     if (compound) {
-      // Claim the region whenever a run FORMS (even if the message turns out not
-      // to be translatable), matching the old guard: the leaves it spans belong
-      // to the run and must not be recorded separately either way.
       consumed.push(contentRegion(path.node));
       record(compound.start, compound.end, "jsx-compound", compound.message, path, {
         interpolations: compound.interpolations,
+      });
+      return;
+    }
+    const rich = jsxRichRun(path.node, source);
+    if (rich) {
+      consumed.push(contentRegion(path.node));
+      record(rich.start, rich.end, "jsx-rich", rich.message, path, {
+        interpolations: rich.interpolations,
+        richTags: rich.richTags,
       });
     }
   }
