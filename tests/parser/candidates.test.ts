@@ -341,4 +341,28 @@ describe("recordCandidates — rich text with markup (F4)", () => {
     expect(inner).toBeDefined();
     expect(inner!.role).toBe("jsx-text");
   });
+
+  it("treats a component tag (e.g. Next.js <Link>) as a rich tag — idiomatic next-intl", () => {
+    const src = `function A(){ return <p>Read the <Link href="/t">guide</Link> first</p>; }`;
+    const c = find(recordCandidates(src, "A.tsx"), "Read the <Link>guide</Link> first");
+    expect(c).toBeDefined();
+    expect(c!.role).toBe("jsx-rich");
+    expect(c!.richTags?.map((t) => t.name)).toEqual(["Link"]);
+    expect(c!.richTags?.[0].elementName).toBe("Link");
+  });
+
+  it("drops a newline-only boundary between prose and an inline element (React parity)", () => {
+    // `our\n<a>` renders with NO space in React; the message must match.
+    const src = [
+      "function A(){ return (",
+      "  <p>",
+      "    agree to our",
+      `    <a href="/t">Terms</a>`,
+      "  </p>",
+      "); }",
+    ].join("\n");
+    const c = recordCandidates(src, "A.tsx").find((x) => x.role === "jsx-rich");
+    expect(c).toBeDefined();
+    expect(c!.sanitized).toBe("agree to our<a>Terms</a>");
+  });
 });
