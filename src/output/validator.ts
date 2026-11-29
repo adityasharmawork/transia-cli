@@ -10,6 +10,7 @@ export function validateTranslation(
   key: string,
   original: string,
   translated: string,
+  targetLocale?: string,
 ): ValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -48,6 +49,37 @@ export function validateTranslation(
   // Misnested or unbalanced braces would corrupt the catalog / interpolation.
   if (!translatedArgs.balanced) {
     errors.push(`"${key}": unbalanced or misnested braces in translation`);
+  }
+
+  // ICU plural category coverage: when the ORIGINAL is a plural, the translation
+  // must carry every CLDR cardinal category the target locale requires (Arabic
+  // has 6, Japanese 1). A missing category renders wrong for some counts — the
+  // whole point of F7 — so it's an error, not a warning.
+  if (targetLocale) {
+    const originalCats = pluralCategories(original);
+    if (originalCats) {
+      const translatedCats = pluralCategories(translated);
+      if (!translatedCats) {
+        errors.push(
+          `"${key}": plural message lost its {count, plural, …} structure in translation`,
+        );
+      } else {
+        let required: readonly string[] = [];
+        try {
+          required = new Intl.PluralRules(targetLocale).resolvedOptions().pluralCategories;
+        } catch {
+          required = []; // unknown locale → skip the category check rather than throw
+        }
+        const missingCats = required.filter((c) => !translatedCats.has(c));
+        if (missingCats.length > 0) {
+          errors.push(
+            `"${key}": plural translation missing ${targetLocale} categor${
+              missingCats.length > 1 ? "ies" : "y"
+            }: ${missingCats.join(", ")}`,
+          );
+        }
+      }
+    }
   }
 
   // New HTML tags that weren't in original
@@ -114,6 +146,40 @@ function parsePlaceholders(s: string): { args: string[]; balanced: boolean } {
   }
   if (depth !== 0) balanced = false;
   return { args, balanced };
+}
+
+const PLURAL_HEADER = /\{\s*[A-Za-z0-9_]+\s*,\s*plural\s*,/;
+const CLDR_CATEGORIES = new Set(["zero", "one", "two", "few", "many", "other"]);
+
+/**
+ * The set of CLDR keyword plural categories (zero/one/two/few/many/other) present
+ * in an ICU plural message, or null when the message has no `{arg, plural, …}`.
+ * Depth-aware: selectors are parsed at the plural body's top level, so a category
+ * keyword appearing inside a sub-message's TEXT is not miscounted. Explicit `=N`
+ * selectors are ignored (extras, not CLDR categories).
+ */
+function pluralCategories(message: string): Set<string> | null {
+  const h = PLURAL_HEADER.exec(message);
+  if (!h) return null;
+  const cats = new Set<string>();
+  let i = h.index + h[0].length; // just past `{arg, plural,`
+  for (;;) {
+    while (i < message.length && /\s/.test(message[i])) i++;
+    if (i >= message.length || message[i] === "}") break; // end of the plural
+    const start = i;
+    while (i < message.length && !/[\s{]/.test(message[i])) i++;
+    const selector = message.slice(start, i).trim();
+    while (i < message.length && /\s/.test(message[i])) i++;
+    if (message[i] !== "{") break; // malformed → stop scanning
+    let depth = 0;
+    do {
+      if (message[i] === "{") depth++;
+      else if (message[i] === "}") depth--;
+      i++;
+    } while (i < message.length && depth > 0);
+    if (CLDR_CATEGORIES.has(selector)) cats.add(selector);
+  }
+  return cats;
 }
 
 /** Elements of `a` not covered by `b`, respecting multiplicity. */

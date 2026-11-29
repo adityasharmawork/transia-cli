@@ -46,4 +46,10 @@ describe("buildTranslationPrompt — glossary, do-not-translate, formality", () 
     expect(system).toMatch(/JSON/);
     expect(user).toContain("Sign up now");
   });
+
+  it("instructs the model to expand ICU plural categories for the target locale", () => {
+    const { system } = buildTranslationPrompt(base);
+    expect(system).toMatch(/plural/i);
+    expect(system).toMatch(/categor/i); // mentions producing the locale's plural categories
+  });
 });

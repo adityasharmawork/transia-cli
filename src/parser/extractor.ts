@@ -1,4 +1,4 @@
-import { recordCandidates } from "./candidates.js";
+import { recordCandidates, type RecordOptions } from "./candidates.js";
 import { isLikelyUserFacing } from "./classify.js";
 
 export interface ExtractedString {
@@ -39,11 +39,11 @@ export function extractStringsFromSource(
   source: string,
   filePath: string,
   excludeAttributes: string[] = [],
-  richText = true,
+  opts: RecordOptions = {},
 ): ExtractionResult {
-  // `richText` must match what `apply` uses (next-intl only) so the two agree on
-  // whether a run is one rich message or separate per-node strings.
-  const candidates = recordCandidates(source, filePath, { richText });
+  // These next-intl-only options (richText, plural) must match what `apply` uses,
+  // so extract and apply agree on whether a run is one message or separate strings.
+  const candidates = recordCandidates(source, filePath, opts);
   const strings: ExtractedString[] = [];
   const seen = new Set<string>();
 

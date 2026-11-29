@@ -24,7 +24,12 @@ export type CandidateRole =
   // placeholders `<tag>…</tag>` (and any simple interpolations). Carries
   // `richTags` + `interpolations`; applied via next-intl `t.rich("key", { tag:
   // (chunks) => <el>{chunks}</el>, name: expr })`. (F4)
-  | "jsx-rich";
+  | "jsx-rich"
+  // A `count === 1 ? singular : plural` ternary joined into ONE ICU plural
+  // message `{count, plural, one {…} other {…}}`. Carries the count as its single
+  // `interpolations` entry; applied as `t("key", { count: <expr> })` (already
+  // inside a `{}` container, like `template`). next-intl only. (F7)
+  | "plural";
 
 /**
  * A single translatable site in a source file, identified by its exact byte
@@ -672,6 +677,95 @@ function jsxRichRun(node: any, source: string): RichRun | null {
   return { message, interpolations, richTags, start, end };
 }
 
+interface PluralRun {
+  message: string;
+  countName: string;
+  countStart: number;
+  countEnd: number;
+  start: number;
+  end: number;
+}
+
+/** The count operand of a `X === 1` / `1 === X` (or `!==`) test, with whether the
+ *  test is negated, or null when the test isn't an equality against the literal 1. */
+function pluralCountOperand(test: any): { expr: any; negated: boolean } | null {
+  if (test?.type !== "BinaryExpression") return null;
+  const op = test.operator;
+  if (op !== "===" && op !== "!==" && op !== "==" && op !== "!=") return null;
+  const negated = op === "!==" || op === "!=";
+  const isOne = (n: any) => n?.type === "NumericLiteral" && n.value === 1;
+  const isCount = (n: any) =>
+    n?.type === "Identifier" ||
+    (n?.type === "MemberExpression" && !n.computed && n.property?.type === "Identifier");
+  if (isOne(test.right) && isCount(test.left)) return { expr: test.left, negated };
+  if (isOne(test.left) && isCount(test.right)) return { expr: test.right, negated };
+  return null;
+}
+
+/**
+ * Render one ternary branch to ICU plural sub-message text: a StringLiteral is its
+ * value verbatim; a TemplateLiteral is its cooked text with every `${count}`
+ * replaced by `#`. Returns null (→ the whole plural bails) when the branch is
+ * neither, or interpolates anything OTHER than the count (PR1). `hasCountInterp`
+ * flags whether a `#` was emitted — the plural discriminator.
+ */
+function pluralBranchText(
+  branch: any,
+  source: string,
+  countText: string,
+): { text: string; hasCountInterp: boolean } | null {
+  if (branch?.type === "StringLiteral") return { text: branch.value, hasCountInterp: false };
+  if (branch?.type === "TemplateLiteral") {
+    const { quasis, expressions } = branch;
+    let text = "";
+    let hasCountInterp = false;
+    for (let i = 0; i < quasis.length; i++) {
+      text += quasis[i].value.cooked ?? quasis[i].value.raw;
+      if (i < expressions.length) {
+        if (source.slice(expressions[i].start, expressions[i].end) !== countText) return null;
+        text += "#";
+        hasCountInterp = true;
+      }
+    }
+    return { text, hasCountInterp };
+  }
+  return null;
+}
+
+/**
+ * If a ConditionalExpression is a `count === 1 ? singular : plural` pluralization,
+ * assemble it into one ICU plural message `{count, plural, one {…} other {…}}` and
+ * return the overwrite span + the count operand. Returns null (bail → the branches
+ * fall back to per-string `conditional` extraction, no regression) when the test
+ * isn't `X (=|!)== 1`, a branch isn't a string/template, a branch interpolates a
+ * non-count expression, or NEITHER branch interpolates the count (the discriminator
+ * that keeps `rank === 1 ? "Winner" : "Runner-up"` from being mistaken for a plural).
+ */
+function pluralTernary(node: any, source: string): PluralRun | null {
+  if (node?.type !== "ConditionalExpression") return null;
+  const operand = pluralCountOperand(node.test);
+  if (!operand) return null;
+  const countText = source.slice(operand.expr.start, operand.expr.end);
+
+  // `=== 1` → consequent is the singular (one); `!== 1` flips it.
+  const oneBranch = operand.negated ? node.alternate : node.consequent;
+  const otherBranch = operand.negated ? node.consequent : node.alternate;
+  const one = pluralBranchText(oneBranch, source, countText);
+  const other = pluralBranchText(otherBranch, source, countText);
+  if (!one || !other) return null;
+  if (!one.hasCountInterp && !other.hasCountInterp) return null; // not a plural → fall back
+
+  const countName = operand.expr.type === "Identifier" ? operand.expr.name : "count";
+  return {
+    message: `{${countName}, plural, one {${one.text}} other {${other.text}}}`,
+    countName,
+    countStart: operand.expr.start,
+    countEnd: operand.expr.end,
+    start: node.start,
+    end: node.end,
+  };
+}
+
 /**
  * The byte region BETWEEN an element/fragment's tags — everything a run owns.
  * A run's overwrite span is narrower (it trims outer whitespace), but suppression
@@ -697,6 +791,14 @@ function contentRegion(node: any): [number, number] {
  */
 export interface RecordOptions {
   richText?: boolean;
+  /**
+   * Join a `count === 1 ? singular : plural` ternary into one ICU plural message
+   * (`plural` role, applied via next-intl `t("key", { count })`). next-intl-ONLY,
+   * for the same reasons as `richText`: inline ICU plurals don't survive the
+   * i18next JSON serializer and plain react-i18next uses `_one/_other` key
+   * suffixes. Off → the branches fall back to per-string `conditional`. Default on.
+   */
+  plural?: boolean;
 }
 
 export function recordCandidates(
@@ -705,6 +807,7 @@ export function recordCandidates(
   opts: RecordOptions = {},
 ): Candidate[] {
   const richText = opts.richText ?? true;
+  const plural = opts.plural ?? true;
   const candidates: Candidate[] = [];
 
   // Byte regions already claimed by a joined run (compound or rich). Every leaf
@@ -812,6 +915,24 @@ export function recordCandidates(
 
     JSXFragment(path: any) {
       recordRunVisitor(path);
+    },
+
+    ConditionalExpression(path: any) {
+      if (!plural) return; // i18next: no inline ICU plurals → branches fall back
+      if (isConsumed(path.node)) return;
+      // Only a ternary rendered as a JSX CHILD (inside `{…}`) — not a JSX attribute
+      // value or arbitrary logic — is a pluralization site.
+      const parent = path.parentPath;
+      if (parent?.node?.type !== "JSXExpressionContainer") return;
+      const grand = parent.parentPath?.node?.type;
+      if (grand !== "JSXElement" && grand !== "JSXFragment") return;
+      const run = pluralTernary(path.node, source);
+      if (!run) return;
+      // Claim the whole ternary so its branch strings/templates aren't ALSO recorded.
+      consumed.push([run.start, run.end]);
+      record(run.start, run.end, "plural", run.message, path, {
+        interpolations: [{ name: run.countName, exprStart: run.countStart, exprEnd: run.countEnd }],
+      });
     },
 
     JSXText(path: any) {

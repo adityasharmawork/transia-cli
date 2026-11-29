@@ -184,6 +184,25 @@ describe("apply transformSource — rich text with markup (F4)", () => {
     expect(second).toBe(first);
   });
 
+  it("wraps a plural ternary into a t() call with a plural message key", () => {
+    const src = `function A(){ const count=3; return <p>{count === 1 ? "1 item" : \`\${count} items\`}</p>; }`;
+    const out = run(src);
+    expect(out).toMatch(/\{t\("[^"]+", \{ count: count \}\)\}/);
+    expect(out).not.toContain('"1 item"'); // the ternary branches are gone from the body
+    expect(out).toContain("useTranslations");
+    expect(parseOk(out)).toBe(true);
+  });
+
+  it("is idempotent for a plural ternary (second apply is a no-op)", () => {
+    const src = `function A(){ const count=3; return <p>{count === 1 ? "1 item" : \`\${count} items\`}</p>; }`;
+    const first = run(src);
+    const second = transformSource(first, "T.tsx", {
+      knownHashes: knownFrom(first),
+      format: "next-intl",
+    }).output;
+    expect(second).toBe(first);
+  });
+
   it("does NOT emit t.rich for i18next projects (falls back to per-node t())", () => {
     const src = `function A(){ return <p>Agree to our <a href="/terms">Terms</a> please</p>; }`;
     // i18next has no t.rich; known hashes come from the per-node (non-rich) recording

@@ -62,14 +62,15 @@ function buildReplacement(c: Candidate, tName: string, source: string): string {
     return `{${tName}.rich("${key}", { ${parts.join(", ")} })}`;
   }
 
-  if (c.role === "template" || c.role === "jsx-compound") {
+  if (c.role === "template" || c.role === "jsx-compound" || c.role === "plural") {
     const parts = interpolationValueParts(c, source);
     const callExpr =
       parts.length > 0
         ? `${tName}("${key}", { ${parts.join(", ")} })`
         : `${tName}("${key}")`;
-    // A template literal already sits inside its own `{…}` expression container;
-    // a compound run replaces raw JSX children, so it needs wrapping braces.
+    // A template literal and a plural ternary already sit inside their own `{…}`
+    // expression container; a compound run replaces raw JSX children, so it needs
+    // wrapping braces.
     return c.role === "jsx-compound" ? `{${callExpr}}` : callExpr;
   }
 
@@ -94,9 +95,11 @@ export function transformSource(
   opts: TransformOptions,
 ): TransformResult {
   const exclude = opts.excludeAttributes ?? [];
-  // Rich-text joining (t.rich) is next-intl-only; i18next falls back to per-node.
+  // Rich text (t.rich) and ICU plurals are next-intl-only; i18next falls back.
+  const nextIntl = opts.format === "next-intl";
   const candidates = recordCandidates(source, filePath, {
-    richText: opts.format === "next-intl",
+    richText: nextIntl,
+    plural: nextIntl,
   });
 
   let keep = candidates.filter(
