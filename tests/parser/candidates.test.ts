@@ -169,12 +169,24 @@ describe("recordCandidates — compound interpolation (F5)", () => {
     );
   });
 
-  it("does NOT form a compound when a nested element is present (F4 territory) — falls back", () => {
+  it("does NOT form a compound when a nested element is present (F4 joins it as a rich run)", () => {
     const src = `function A(){ const x=1; return <p>Agree to <a href="/t">Terms</a> {x}</p>; }`;
     const cands = recordCandidates(src, "A.tsx");
     expect(cands.find((c) => c.role === "jsx-compound")).toBeUndefined();
-    expect(find(cands, "Agree to")).toBeDefined();
-    expect(find(cands, "Terms")).toBeDefined();
+    // F4: a nested element turns this into ONE rich-text message, not fragments.
+    const rich = cands.find((c) => c.role === "jsx-rich");
+    expect(rich).toBeDefined();
+    expect(rich!.sanitized).toBe("Agree to <a>Terms</a> {x}");
+  });
+
+  it("keeps a single-space separator between interpolations as ONE space (React parity)", () => {
+    const src = `function A(){ const first='f',last='l'; return <p>Hello {first} {last}</p>; }`;
+    const c = find(recordCandidates(src, "A.tsx"), "Hello {first} {last}");
+    expect(c).toBeDefined();
+    expect(c!.role).toBe("jsx-compound");
+    // not "Hello {first}  {last}" (two spaces) — the whitespace-only text node
+    // between the two interpolations renders as exactly one space, like the browser.
+    expect(c!.sanitized).toBe("Hello {first} {last}");
   });
 
   it("does NOT form a compound when an expression is not a simple interpolation — falls back", () => {
@@ -246,5 +258,126 @@ describe("recordCandidates — compound interpolation (F5)", () => {
     const c = find(recordCandidates(src, "A.tsx"), "You have{count}new messages");
     expect(c).toBeDefined();
     expect(c!.role).toBe("jsx-compound");
+  });
+});
+
+describe("recordCandidates — rich text with markup (F4)", () => {
+  it("joins text + inline elements into one jsx-rich message with tag placeholders", () => {
+    const src = `function A(){ return <p>By continuing you agree to our <a href="/terms">Terms</a> and <a href="/privacy">Privacy</a>.</p>; }`;
+    const cands = recordCandidates(src, "A.tsx");
+    const c = cands.find((x) => x.role === "jsx-rich");
+    expect(c).toBeDefined();
+    expect(c!.sanitized).toBe(
+      "By continuing you agree to our <a>Terms</a> and <a2>Privacy</a2>.",
+    );
+    expect(c!.richTags?.map((t) => t.name)).toEqual(["a", "a2"]);
+    // the closing-tag element name is the real tag, not the disambiguated placeholder
+    expect(c!.richTags?.map((t) => t.elementName)).toEqual(["a", "a"]);
+    const [t0, t1] = c!.richTags!;
+    expect(src.slice(t0.openStart, t0.openEnd)).toBe(`<a href="/terms">`);
+    expect(src.slice(t1.openStart, t1.openEnd)).toBe(`<a href="/privacy">`);
+    // the whole sentence (between the <p> tags) is overwritten as one span
+    expect(src.slice(c!.start, c!.end)).toBe(
+      `By continuing you agree to our <a href="/terms">Terms</a> and <a href="/privacy">Privacy</a>.`,
+    );
+    // the inner link text is NOT also recorded as its own candidate
+    expect(find(cands, "Terms")).toBeUndefined();
+    expect(find(cands, "Privacy")).toBeUndefined();
+    expect(find(cands, "and")).toBeUndefined();
+  });
+
+  it("handles a single inline emphasis element mid-sentence", () => {
+    const src = `function A(){ return <p>This is <strong>very</strong> important</p>; }`;
+    const c = find(recordCandidates(src, "A.tsx"), "This is <strong>very</strong> important");
+    expect(c).toBeDefined();
+    expect(c!.role).toBe("jsx-rich");
+    expect(c!.richTags?.map((t) => t.name)).toEqual(["strong"]);
+  });
+
+  it("mixes simple interpolations and inline elements in one message", () => {
+    const src = `function A(){ const name='x'; return <p>Hi {name}, see our <a href="/t">Terms</a></p>; }`;
+    const c = find(recordCandidates(src, "A.tsx"), "Hi {name}, see our <a>Terms</a>");
+    expect(c).toBeDefined();
+    expect(c!.role).toBe("jsx-rich");
+    expect(c!.interpolations?.map((i) => i.name)).toEqual(["name"]);
+    expect(c!.richTags?.map((t) => t.name)).toEqual(["a"]);
+  });
+
+  it("disambiguates a tag name that would collide with an interpolation name", () => {
+    // interpolation {a} claims "a"; the <a> element must take the next free name
+    const src = `function A(){ const a=1; return <p>Score {a} is <a href="/x">here</a></p>; }`;
+    const c = recordCandidates(src, "A.tsx").find((x) => x.role === "jsx-rich");
+    expect(c).toBeDefined();
+    expect(c!.interpolations?.map((i) => i.name)).toEqual(["a"]);
+    expect(c!.richTags?.map((t) => t.name)).toEqual(["a2"]);
+    expect(c!.sanitized).toBe("Score {a} is <a2>here</a2>");
+  });
+
+  it("BAILS on a void/self-closing element child (falls back, no jsx-rich)", () => {
+    const src = `function A(){ return <p>Line one<br/>line two</p>; }`;
+    const cands = recordCandidates(src, "A.tsx");
+    expect(cands.find((x) => x.role === "jsx-rich")).toBeUndefined();
+    expect(find(cands, "Line one")).toBeDefined();
+    expect(find(cands, "line two")).toBeDefined();
+  });
+
+  it("BAILS when an inline element has nested elements (deeper nesting)", () => {
+    const src = `function A(){ return <p>Agree to the <a href="/t"><b>Terms</b></a> now</p>; }`;
+    const cands = recordCandidates(src, "A.tsx");
+    expect(cands.find((x) => x.role === "jsx-rich")).toBeUndefined();
+  });
+
+  it("BAILS when an inline element contains an expression", () => {
+    const src = `function A(){ const u='x'; return <p>Hi <a href="/t">{u}</a> there</p>; }`;
+    const cands = recordCandidates(src, "A.tsx");
+    expect(cands.find((x) => x.role === "jsx-rich")).toBeUndefined();
+  });
+
+  it("does NOT form a rich run without direct text (a block wrapper recurses)", () => {
+    const src = `function A(){ return <div><a href="/x">Learn more</a></div>; }`;
+    const cands = recordCandidates(src, "A.tsx");
+    expect(cands.find((x) => x.role === "jsx-rich")).toBeUndefined();
+    const inner = find(cands, "Learn more");
+    expect(inner).toBeDefined();
+    expect(inner!.role).toBe("jsx-text");
+  });
+
+  it("treats a component tag (e.g. Next.js <Link>) as a rich tag — idiomatic next-intl", () => {
+    const src = `function A(){ return <p>Read the <Link href="/t">guide</Link> first</p>; }`;
+    const c = find(recordCandidates(src, "A.tsx"), "Read the <Link>guide</Link> first");
+    expect(c).toBeDefined();
+    expect(c!.role).toBe("jsx-rich");
+    expect(c!.richTags?.map((t) => t.name)).toEqual(["Link"]);
+    expect(c!.richTags?.[0].elementName).toBe("Link");
+  });
+
+  it("does NOT form a rich run when richText is disabled (i18next fallback)", () => {
+    const src = `function A(){ return <p>Agree to our <a href="/terms">Terms</a> please</p>; }`;
+    const cands = recordCandidates(src, "A.tsx", { richText: false });
+    expect(cands.find((x) => x.role === "jsx-rich")).toBeUndefined();
+    // falls back to per-node extraction — the inner pieces are recorded separately
+    expect(find(cands, "Terms")).toBeDefined();
+    expect(find(cands, "Agree to our")).toBeDefined();
+  });
+
+  it("still forms a rich run when richText is enabled explicitly", () => {
+    const src = `function A(){ return <p>Agree to our <a href="/terms">Terms</a> please</p>; }`;
+    const cands = recordCandidates(src, "A.tsx", { richText: true });
+    expect(cands.find((x) => x.role === "jsx-rich")).toBeDefined();
+  });
+
+  it("drops a newline-only boundary between prose and an inline element (React parity)", () => {
+    // `our\n<a>` renders with NO space in React; the message must match.
+    const src = [
+      "function A(){ return (",
+      "  <p>",
+      "    agree to our",
+      `    <a href="/t">Terms</a>`,
+      "  </p>",
+      "); }",
+    ].join("\n");
+    const c = recordCandidates(src, "A.tsx").find((x) => x.role === "jsx-rich");
+    expect(c).toBeDefined();
+    expect(c!.sanitized).toBe("agree to our<a>Terms</a>");
   });
 });

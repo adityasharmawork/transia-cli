@@ -101,6 +101,7 @@ export async function translateCommand(
         source,
         relativePath,
         config.apply?.excludeAttributes ?? [],
+        config.output.format === "next-intl", // rich-text joining is next-intl only
       );
 
       if (result.errors.length > 0) {
