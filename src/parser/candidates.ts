@@ -492,8 +492,34 @@ function jsxCompoundRun(node: any, source: string): CompoundRun | null {
   return { message, interpolations, start, end };
 }
 
+/**
+ * The byte region BETWEEN an element/fragment's tags — everything a run owns.
+ * A run's overwrite span is narrower (it trims outer whitespace), but suppression
+ * must claim the whole content region so a child text node that begins in the
+ * trimmed-off leading whitespace is still recognised as "inside the run". The
+ * element/fragment node itself starts before its opening tag ends, so it is never
+ * contained in its own content region (never self-suppressed).
+ */
+function contentRegion(node: any): [number, number] {
+  if (node.type === "JSXFragment") {
+    return [node.openingFragment.end, node.closingFragment.start];
+  }
+  return [node.openingElement.end, node.closingElement?.start ?? node.end];
+}
+
 export function recordCandidates(source: string, filePath: string): Candidate[] {
   const candidates: Candidate[] = [];
+
+  // Byte regions already claimed by a joined run (compound or rich). Every leaf
+  // visitor (JSXText / StringLiteral / TemplateLiteral) and the run-forming
+  // element/fragment visitor skip a node that lies inside one, so a run's nested
+  // text/attributes are never ALSO recorded as separate sites (which would
+  // produce overlapping edits and make safe-write skip the whole file). Babel
+  // enters a parent before its children, so the owner pushes its region before
+  // any descendant is visited.
+  const consumed: Array<[number, number]> = [];
+  const isConsumed = (node: any): boolean =>
+    consumed.some(([cs, ce]) => node.start >= cs && node.end <= ce);
 
   let ast;
   try {
@@ -551,31 +577,39 @@ export function recordCandidates(source: string, filePath: string): Candidate[] 
     });
   }
 
-  // Shared by the JSXElement and JSXFragment visitors: record a compound
-  // interpolation message (text + simple `{expr}` siblings) as one candidate.
-  function recordCompoundVisitor(path: any): void {
-    const run = jsxCompoundRun(path.node, source);
-    if (!run) return;
-    record(run.start, run.end, "jsx-compound", run.message, path, {
-      interpolations: run.interpolations,
-    });
+  // Shared by the JSXElement and JSXFragment visitors: if this element/fragment's
+  // direct children form a single joined message (compound interpolation), record
+  // it as one candidate and claim its content region so the nested leaves below
+  // are suppressed. A run inside an already-claimed region is skipped.
+  function recordRunVisitor(path: any): void {
+    if (isConsumed(path.node)) return;
+    const compound = jsxCompoundRun(path.node, source);
+    if (compound) {
+      // Claim the region whenever a run FORMS (even if the message turns out not
+      // to be translatable), matching the old guard: the leaves it spans belong
+      // to the run and must not be recorded separately either way.
+      consumed.push(contentRegion(path.node));
+      record(compound.start, compound.end, "jsx-compound", compound.message, path, {
+        interpolations: compound.interpolations,
+      });
+    }
   }
 
   traverse(ast, {
     JSXElement(path: any) {
-      recordCompoundVisitor(path);
+      recordRunVisitor(path);
     },
 
     JSXFragment(path: any) {
-      recordCompoundVisitor(path);
+      recordRunVisitor(path);
     },
 
     JSXText(path: any) {
       const raw: string = path.node.value;
       if (!raw.trim()) return;
-      // Owned by a compound run (text + {expr}); the JSXElement/JSXFragment
-      // visitor records it as one message — don't also emit the fragment.
-      if (jsxCompoundRun(path.parent, source)) return;
+      // Owned by a joined run (the element/fragment visitor claimed this region);
+      // it records the whole run as one message — don't also emit the fragment.
+      if (isConsumed(path.node)) return;
       const leading = raw.length - raw.trimStart().length;
       const trailing = raw.length - raw.trimEnd().length;
       record(
@@ -588,6 +622,7 @@ export function recordCandidates(source: string, filePath: string): Candidate[] 
     },
 
     StringLiteral(path: any) {
+      if (isConsumed(path.node)) return; // inside a joined run (e.g. a nested tag's attribute)
       if (isInsideImport(path)) return;
       if (isInsideSkippableCall(path)) return;
       if (!isInsideJSX(path)) return;
@@ -621,6 +656,7 @@ export function recordCandidates(source: string, filePath: string): Candidate[] 
     },
 
     TemplateLiteral(path: any) {
+      if (isConsumed(path.node)) return; // inside a joined run
       if (isInsideSkippableCall(path)) return;
       if (path.parent?.type === "TaggedTemplateExpression") return;
       if (!isInsideJSX(path)) return;
