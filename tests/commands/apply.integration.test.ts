@@ -218,3 +218,52 @@ describe("apply transformSource — rich text with markup (F4)", () => {
     expect(parseOk(out)).toBe(true);
   });
 });
+
+describe("apply transformSource — E2-4 render positions (E2E 2026-11-29 regressions)", () => {
+  // The exact shapes that made the E2E app return HTTP 500 in es/de/ja and render a
+  // password field as plain text. Non-copy sites must come through byte-identical.
+  const pricing = `export function PricingTable({ yearly, price, renewal }: any) {
+  return (
+    <section>
+      <td>{new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(price)}</td>
+      <p>Your plan renews on {renewal.toLocaleDateString("en-US", { dateStyle: "long" })}.</p>
+      <p className={yearly ? "badge badge-green" : "badge"}>{yearly ? "Best value" : "Most flexible"}</p>
+      <input type={yearly ? "password" : "text"} placeholder="Your password" />
+      <a href={\`/docs/\${price}\`} data-testid={\`nav-\${price}\`}>Read the docs</a>
+    </section>
+  );
+}`;
+
+  it("leaves Intl options, className/type/href/data-testid ternaries+templates untouched", () => {
+    const out = run(pricing);
+    for (const kept of [
+      `new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })`,
+      `toLocaleDateString("en-US", { dateStyle: "long" })`,
+      `className={yearly ? "badge badge-green" : "badge"}`,
+      `type={yearly ? "password" : "text"}`,
+      "href={`/docs/${price}`}",
+      "data-testid={`nav-${price}`}",
+    ]) {
+      expect(out).toContain(kept);
+    }
+    // …while the real copy is still translated.
+    expect(out).not.toContain(`"Best value"`);
+    expect(out).not.toContain(`"Your password"`);
+    expect(out).not.toContain(">Read the docs<");
+    expect(parseOk(out)).toBe(true);
+  });
+
+  it("does not re-wrap an existing namespaced translator call (tNav)", () => {
+    const src = `import { useTranslations } from "next-intl";
+export function Nav() {
+  const tNav = useTranslations("nav");
+  return <a href="/">{tNav("home")}</a>;
+}`;
+    expect(run(src)).toBe(src);
+  });
+
+  it("is idempotent on its own output", () => {
+    const once = run(pricing);
+    expect(run(once)).toBe(once);
+  });
+});
