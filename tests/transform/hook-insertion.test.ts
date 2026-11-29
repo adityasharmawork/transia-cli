@@ -1,0 +1,179 @@
+import { describe, it, expect } from "vitest";
+import { parse } from "@babel/parser";
+import { transformSource } from "../../src/commands/apply";
+import { recordCandidates } from "../../src/parser/candidates";
+import { isLikelyUserFacing } from "../../src/parser/classify";
+
+// R3 (audit BA-2/3/4/5/9): a hook may only go at the top level of a COMPONENT
+// (or custom hook) — never in a callback, handler, helper or loop — and must
+// never be shadowed, duplicated, or spliced into a string / JSX text.
+
+const parsesOk = (s: string) => {
+  try {
+    parse(s, { sourceType: "module", plugins: ["jsx", "typescript"] });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const run = (src: string, format: "next-intl" | "i18next" = "next-intl") => {
+  const known = new Set(
+    recordCandidates(src, "T.tsx", { richText: format === "next-intl", plural: format === "next-intl" })
+      .filter((c) => isLikelyUserFacing(c, []))
+      .map((c) => c.hash),
+  );
+  return transformSource(src, "T.tsx", { knownHashes: known, format });
+};
+
+const hookCount = (s: string) => (s.match(/useTranslations\(\)|useTranslation\(\)/g) ?? []).length;
+
+describe("BA-3 the hook goes into the component, never a callback / handler / helper", () => {
+  it("forwardRef: hook in the component arrow, not in the onClick handler", () => {
+    const src = `import { forwardRef } from "react";
+export const SaveButton = forwardRef((props: any, ref: any) => (
+  <button ref={ref} onClick={() => alert("ok")}>Save changes</button>
+));`;
+    const { output } = run(src);
+    expect(hookCount(output)).toBe(1);
+    expect(output).toContain(`onClick={() => alert("ok")}`); // handler untouched
+    expect(output).toMatch(/forwardRef\(\(props: any, ref: any\) => \{\s*const t = useTranslations\(\);/);
+    expect(parsesOk(output)).toBe(true);
+  });
+
+  it("memo(function Card): hook in Card's body, not in the .map callback", () => {
+    const src = `import { memo } from "react";
+export const Card = memo(function Card({ items }: any) {
+  return <ul>{items.map((i: any) => <li key={i}>Menu item</li>)}</ul>;
+});`;
+    const { output } = run(src);
+    expect(hookCount(output)).toBe(1);
+    expect(output).toMatch(/function Card\(\{ items \}: any\) \{\s*const t = useTranslations\(\);/);
+    expect(output).toContain("(i: any) => <li key={i}>{t(");
+  });
+
+  it("a lowercase render helper inside a component closes over the component's t", () => {
+    const src = `export function List({ items }: any) {
+  const renderLabel = (i: any) => <span>Label text</span>;
+  return <ul>{items.map(renderLabel)}</ul>;
+}`;
+    const { output } = run(src);
+    expect(hookCount(output)).toBe(1);
+    expect(output).toMatch(/export function List\(\{ items \}: any\) \{\s*const t = useTranslations\(\);/);
+    expect(output).toContain(`const renderLabel = (i: any) => <span>{t(`);
+  });
+
+  it("skips (and reports) a module-level helper and module-level JSX — no hook outside a component", () => {
+    const src = `function statusBadge() { return <span>Active badge</span>; }
+const ROWS = ["a"].map((r) => <li key={r}>Module row</li>);
+export function Page() { return <div>{statusBadge()}{ROWS}<p>Page body text</p></div>; }`;
+    const { output, skippedComponents } = run(src);
+    expect(output).toContain("<span>Active badge</span>");
+    expect(output).toContain("<li key={r}>Module row</li>");
+    expect(output).not.toContain("<p>Page body text</p>"); // the real component is still applied
+    expect(hookCount(output)).toBe(1);
+    expect(skippedComponents.length).toBeGreaterThan(0);
+  });
+
+  it("custom hooks (useX) may host the hook", () => {
+    const src = `export function useLabels() { return { title: <b>Dashboard title</b> }; }`;
+    const { output } = run(src);
+    expect(output).toMatch(/export function useLabels\(\) \{\s*const t = useTranslations\(\);/);
+  });
+});
+
+describe("BA-2 / BA-4 reuse only a real, unshadowed ROOT hook", () => {
+  it("does not reuse a namespaced hook (flat keys would resolve as nav.key)", () => {
+    const src = `import { useTranslations } from "next-intl";
+export function Nav() {
+  const tNav = useTranslations("nav");
+  return <a>{tNav("home")} Sign out now</a>;
+}`;
+    const { output } = run(src);
+    expect(output).toMatch(/const t = useTranslations\(\);/);
+    expect(output).toContain(`useTranslations("nav")`);
+  });
+
+  it("reuses an existing root hook instead of declaring a second one", () => {
+    const src = `import { useTranslations } from "next-intl";
+export function A() {
+  const t = useTranslations();
+  return <p>Fresh new copy</p>;
+}`;
+    const { output } = run(src);
+    expect(hookCount(output)).toBe(1);
+    expect(output).toContain(`{t("fresh_new_copy_`);
+  });
+
+  it("a hook name that only appears in a comment is not a hook; a shadowing map((t)=>…) forces a fresh name", () => {
+    const src = `// TODO migrate to useTranslations() later
+export function Rows({ rows }: any) {
+  return <div><h2>Popular tags</h2>{rows.map((t: any) => <i key={t}>{t}</i>)}</div>;
+}`;
+    const { output } = run(src);
+    expect(output).toContain(`import { useTranslations } from "next-intl";`);
+    expect(output).toMatch(/const tTransia = useTranslations\(\);/);
+    expect(output).toContain(`{tTransia("popular_tags_`);
+  });
+
+  it("i18next: re-applying a component that already has const { t } = useTranslation() adds no duplicate", () => {
+    const src = `import { useTranslation } from "react-i18next";
+export function A() {
+  const { t } = useTranslation();
+  return <div><p>{t("old_key_abcdef")}</p><p>Brand new string</p></div>;
+}`;
+    const { output } = run(src, "i18next");
+    expect(hookCount(output)).toBe(1);
+    expect(parsesOk(output)).toBe(true);
+    expect(output).toContain(`{t("brand_new_string_`);
+  });
+
+  it("a destructured ({ t }) param shadows t → fresh name", () => {
+    const src = `export function L({ items }: any) {
+  return <ul>{items.map(({ t }: any) => <li key={t}>Item label</li>)}</ul>;
+}`;
+    const { output } = run(src);
+    expect(output).toMatch(/const tTransia = useTranslations\(\);/);
+    expect(output).toContain(`{tTransia("item_label_`);
+  });
+});
+
+describe("BA-5 the hook is inserted as a statement, never inside a string or JSX text", () => {
+  it("a template literal with a newline before the JSX is left intact", () => {
+    const src = "export function A() { const css = `a\nb`; return <p>Hello there</p>; }";
+    const { output } = run(src);
+    expect(output).toContain("const css = `a\nb`;");
+    expect(output).toMatch(/export function A\(\) \{\s*const t = useTranslations\(\);/);
+    expect(parsesOk(output)).toBe(true);
+  });
+
+  it("JSX that opens on the same line as the body brace gets the hook before it, not in its text", () => {
+    const src = "export function A() { return <div>\n  Hello there\n</div>; }";
+    const { output } = run(src);
+    expect(output).not.toMatch(/<div>[^<]*const t = useTranslations/);
+    expect(output).toMatch(/export function A\(\) \{\s*const t = useTranslations\(\);/);
+  });
+});
+
+describe("BA-9 imports: aliases, pragmas, shebangs, line endings", () => {
+  it("an aliased import doesn't count as importing the name the hook calls", () => {
+    const src = `import { useTranslations as useT } from "next-intl";
+export function A() { const x = useT("nav"); return <p>Plain copy here</p>; }`;
+    const { output } = run(src);
+    expect(output).toMatch(/import \{ useTranslations \} from "next-intl";/);
+  });
+
+  it("inserts after a leading // @ts-nocheck pragma and after a shebang", () => {
+    const nocheck = run(`// @ts-nocheck\nexport function A() { return <p>Some copy text</p>; }`).output;
+    expect(nocheck.startsWith("// @ts-nocheck\n")).toBe(true);
+    const shebang = run(`#!/usr/bin/env node\nexport function A() { return <p>Some copy text</p>; }`).output;
+    expect(shebang.startsWith("#!/usr/bin/env node\n")).toBe(true);
+    expect(parsesOk(shebang)).toBe(true);
+  });
+
+  it("uses CRLF for inserted lines in a CRLF file", () => {
+    const src = "export function A() {\r\n  return <p>Some copy text</p>;\r\n}\r\n";
+    const { output } = run(src);
+    expect(output.replace(/\r\n/g, "")).not.toContain("\n");
+  });
+});

@@ -424,25 +424,56 @@ function enclosingCallName(path: any): string | undefined {
  * not the callback.
  */
 function enclosingComponentPath(path: any): string {
-  let fallback = "";
+  // Audit BA-3: a hook may only live at the top level of a component or custom
+  // hook (Rules of Hooks). Callbacks, event handlers and lowercase helpers
+  // INSIDE a component are skipped — they close over the component's `t`. A
+  // site with no such host (module-level helper / JSX, class component) gets ""
+  // and is skipped + reported by apply, never wired into the wrong function.
   let current = path.parentPath;
   while (current) {
     const type = current.node?.type;
-    if (type === "FunctionDeclaration") return String(current.node.start);
-    if (type === "ArrowFunctionExpression" || type === "FunctionExpression") {
-      const parentType = current.parentPath?.node?.type;
-      if (
-        parentType === "VariableDeclarator" ||
-        parentType === "ExportDefaultDeclaration" ||
-        parentType === "ExportNamedDeclaration"
-      ) {
-        return String(current.node.start);
-      }
-      if (fallback === "") fallback = String(current.node.start);
+    if (
+      (type === "FunctionDeclaration" ||
+        type === "FunctionExpression" ||
+        type === "ArrowFunctionExpression") &&
+      isHookHost(current)
+    ) {
+      return String(current.node.start);
     }
     current = current.parentPath;
   }
-  return fallback;
+  return "";
+}
+
+const COMPONENT_WRAPPERS = new Set(["forwardRef", "memo"]);
+
+/** `forwardRef` / `memo` / `React.forwardRef` / `React.memo`. */
+function isComponentWrapper(callee: any): boolean {
+  if (callee?.type === "Identifier") return COMPONENT_WRAPPERS.has(callee.name);
+  return (
+    callee?.type === "MemberExpression" &&
+    !callee.computed &&
+    callee.property?.type === "Identifier" &&
+    COMPONENT_WRAPPERS.has(callee.property.name)
+  );
+}
+
+/**
+ * Can this function host a hook? A component (PascalCase name), a custom hook
+ * (`useX`), the function passed to forwardRef/memo, or a default export.
+ */
+function isHookHost(fnPath: any): boolean {
+  const node = fnPath.node;
+  const parent = fnPath.parentPath?.node;
+  if (parent?.type === "CallExpression" && parent.arguments[0] === node && isComponentWrapper(parent.callee)) {
+    return true;
+  }
+  if (parent?.type === "ExportDefaultDeclaration") return true;
+  let name: string | undefined = node.id?.name;
+  if (!name && parent?.type === "VariableDeclarator" && parent.id?.type === "Identifier") {
+    name = parent.id.name;
+  }
+  return !!name && (/^[A-Z]/.test(name) || /^use[A-Z0-9]/.test(name));
 }
 
 /**

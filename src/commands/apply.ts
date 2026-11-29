@@ -124,11 +124,17 @@ export function transformSource(
   ];
   const hookPlan = planHooks(source, componentPaths, opts.format);
 
-  // Drop sites whose component could not be safely wired with a hook.
+  // Drop sites whose component could not be safely wired with a hook. A site
+  // with no hook host at all (module-level helper / JSX, class component) is
+  // reported too — it used to be dropped silently, though it was translated.
+  const hostless = keep.some((c) => c.componentPath === "");
   keep = keep.filter(
     (c) => c.componentPath !== "" && !hookPlan.skippedComponents.has(c.componentPath),
   );
-  const skipped = [...hookPlan.skippedComponents.keys()];
+  const skipped = [
+    ...hookPlan.skippedComponents.keys(),
+    ...(hostless ? ["(outside a component)"] : []),
+  ];
   if (keep.length === 0) {
     return { output: source, wrapped: 0, skippedComponents: skipped };
   }
