@@ -93,6 +93,9 @@ export async function translateCommand(
     const extractSpinner = ora("Extracting translatable strings...").start();
 
     const allExtracted = new Map<string, StateExtractedString>();
+    // Keys still referenced as t("key") calls (e.g. already-applied strings):
+    // not extracted any more, but live — --prune must keep them.
+    const referencedKeys = new Set<string>();
     let parseErrors = 0;
 
     for (const file of uniqueFiles) {
@@ -107,6 +110,7 @@ export async function translateCommand(
           richText: nextIntl, // rich text + ICU plurals are next-intl only
           plural: nextIntl,
           includeAttributes: config.apply?.includeAttributes ?? [],
+          referencedKeys,
         },
       );
 
@@ -145,10 +149,22 @@ export async function translateCommand(
     // Every string in source on THIS run: seeds the source catalog and scopes
     // --prune to Transia keys whose source string is gone (audit BT-3/BT-4).
     const live = new Map([...allExtracted].map(([hash, s]) => [hash, s.original]));
-    if (options.prune) {
-      const removed = pruneRemovedStrings(state, new Set(allExtracted.keys()));
-      if (removed > 0) logger.info(`Pruned ${removed} string(s) no longer in source.`);
+    // A file that failed to parse contributed no strings, so pruning now would
+    // delete all of its translations. Refuse for this run (R2a review).
+    const prune = !!options.prune && parseErrors === 0;
+    if (options.prune && !prune) {
+      logger.warn(
+        `--prune skipped: ${parseErrors} file(s) could not be parsed, so their strings can't be told apart from removed ones. Fix the parse errors and re-run.`,
+      );
     }
+    // Drop removed strings from state only AFTER the catalogs were written, so
+    // an aborted run can't persist a pruned state without the matching catalogs.
+    const pruneStateAndSave = (): void => {
+      if (!prune) return;
+      const removed = pruneRemovedStrings(state, new Set(allExtracted.keys()), referencedKeys);
+      if (removed > 0) logger.info(`Pruned ${removed} string(s) no longer in source.`);
+      saveState(projectRoot, state);
+    };
 
     const stringsToTranslate = new Map([...delta.newStrings]);
 
@@ -167,12 +183,15 @@ export async function translateCommand(
       logger.info(
         chalk.green("All strings are already translated. Nothing to do."),
       );
+      if (options.dryRun) return; // a dry run never writes (or prunes) anything
       // Merge current state into the existing catalogs (non-destructive).
       const written = writeMergedCatalogs(projectRoot, state, config, targetLocales, {
         force: !!options.force,
-        prune: !!options.prune,
+        prune,
         live,
+        referenced: referencedKeys,
       });
+      pruneStateAndSave();
       logger.info(
         chalk.green(
           `Wrote ${written} translation files in ${config.output.path}/`,
@@ -330,9 +349,11 @@ export async function translateCommand(
 
     const written = writeMergedCatalogs(projectRoot, state, config, targetLocales, {
       force: !!options.force,
-      prune: !!options.prune,
+      prune,
       live,
+      referenced: referencedKeys,
     });
+    pruneStateAndSave();
 
     outputSpinner.succeed(
       `Wrote ${written} translation files in ${config.output.path}/`,

@@ -40,6 +40,23 @@ describe("extractStringsFromSource (recorder + classifier)", () => {
   });
 });
 
+describe("extractStringsFromSource — referenced keys and parse errors (R2a review)", () => {
+  it("collects keys passed to translator calls (t, t.rich, renamed hooks)", () => {
+    const src = `function A(){ const tTransia = useTranslations();
+      return <div>{t("welcome_home_33efc2")}{t.rich("terms_text_abc123", { a: (c) => <a>{c}</a> })}{tTransia("popular_tags_6f5a51")}</div>; }`;
+    const referencedKeys = new Set<string>();
+    extractStringsFromSource(src, "A.tsx", [], { referencedKeys });
+    expect([...referencedKeys]).toEqual(
+      expect.arrayContaining(["welcome_home_33efc2", "terms_text_abc123", "popular_tags_6f5a51"]),
+    );
+  });
+
+  it("reports a file that fails to parse as an error (so --prune can refuse)", () => {
+    const result = extractStringsFromSource(`function A(){ return <p>Hello there</p`, "A.tsx");
+    expect(result.errors.length).toBeGreaterThan(0);
+  });
+});
+
 describe("extractStringsFromSource — merged per-string context", () => {
   const ctxOf = (source: string, original: string) =>
     extractStringsFromSource(source, "A.tsx").strings.find((s) => s.original === original)?.context;

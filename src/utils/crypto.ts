@@ -13,13 +13,30 @@ export function hashString(str: string): string {
  * to ensure translation keys match between generated files and applied code.
  */
 export function generateKey(original: string, hash: string): string {
-  const base = original
+  const base = keySlug(original);
+  return base ? `${base}_${hash.slice(0, 6)}` : hash.slice(0, 16);
+}
+
+function keySlug(original: string): string {
+  return original
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, "")
     .trim()
     .replace(/\s+/g, "_")
     .slice(0, 50);
-  return base ? `${base}_${hash.slice(0, 6)}` : hash.slice(0, 16);
+}
+
+/**
+ * True if `key` is exactly what {@link generateKey} produces for `original`
+ * (its slug + "_" + 6 hex, or 16 hex for a slug-less string). Precise ownership:
+ * a hand-written key that merely LOOKS generated (`feedback_cafe12` →
+ * "Leave feedback") is not Transia's, so `--prune` never removes it.
+ */
+export function isGeneratedKeyFor(key: string, original: string): boolean {
+  const base = keySlug(original);
+  if (!base) return /^[0-9a-f]{16}$/.test(key);
+  const suffix = key.slice(-6);
+  return /^[0-9a-f]{6}$/.test(suffix) && key === `${base}_${suffix}`;
 }
 
 /**

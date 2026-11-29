@@ -12,6 +12,12 @@ export interface MergeOptions {
    * translations (audit BT-3). Without it, prune is a no-op (safe default).
    */
   liveKeys?: Set<string>;
+  /**
+   * Does Transia own this key? Defaults to the generated-key SHAPE; the writer
+   * passes the precise check (key === generateKey(its source text)) so a
+   * hand-written key that only looks generated is never pruned.
+   */
+  isOwnedKey?: (key: string) => boolean;
 }
 
 /**
@@ -48,8 +54,9 @@ export function mergeCatalogs(
     }
 
     if (opts.prune && opts.liveKeys) {
+      const owned = opts.isOwnedKey ?? isGeneratedKey;
       for (const key of Object.keys(merged)) {
-        if (isGeneratedKey(key) && !opts.liveKeys.has(key)) {
+        if (owned(key) && !opts.liveKeys.has(key)) {
           delete merged[key];
         }
       }

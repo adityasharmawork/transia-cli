@@ -68,10 +68,15 @@ export function readCatalogFiles(
       );
     }
 
-    const raw =
-      parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : {};
+    // A non-object top level (array/primitive) isn't a catalog Transia can merge
+    // into — refuse rather than overwrite the user's content (R2a review).
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new TransiaError(
+        ExitCode.STATE_ERROR,
+        `Translation file "${filePath}" must contain a JSON object at the top level; refusing to overwrite it.`,
+      );
+    }
+    const raw = parsed as Record<string, unknown>;
     const flat =
       format === "next-intl"
         ? toStringRecord(raw)

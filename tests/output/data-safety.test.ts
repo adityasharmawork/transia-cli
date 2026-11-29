@@ -145,4 +145,64 @@ describe("R2a — state: --prune drops strings removed from source (BT-4)", () =
     expect(removed).toBe(1);
     expect(Object.keys(s.strings)).toEqual([HASH]);
   });
+
+  it("keeps a state entry whose key is still referenced in source as t(\"key\") (applied)", () => {
+    const s = state();
+    const removed = pruneRemovedStrings(s, new Set(), new Set([KEY]));
+    expect(removed).toBe(0);
+    expect(Object.keys(s.strings)).toEqual([HASH]);
+  });
+});
+
+describe("R2a review — prune after apply, ownership, odd catalogs", () => {
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "transia-datasafety2-"));
+    mkdirSync(join(root, "locales"), { recursive: true });
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  const read = (l: string) => JSON.parse(readFileSync(resolve(root, "locales", `${l}.json`), "utf-8"));
+  const put = (l: string, data: unknown) =>
+    writeFileSync(resolve(root, "locales", `${l}.json`), JSON.stringify(data, null, 2));
+
+  it("prune keeps translations of strings already applied (referenced as t(\"key\"), not extracted)", () => {
+    // After `apply`, the source holds t("<KEY>") instead of the literal, so the
+    // string is no longer EXTRACTED — but it is referenced, hence still live.
+    put("en", { [KEY]: ORIGINAL });
+    put("es", { [KEY]: "Hola" });
+    const nothingExtracted = new Map<string, string>();
+    writeMergedCatalogs(root, state(), config(), ["es"], {
+      force: false,
+      prune: true,
+      live: nothingExtracted,
+      referenced: new Set([KEY]),
+    });
+    expect(read("es")[KEY]).toBe("Hola");
+    expect(read("en")[KEY]).toBe(ORIGINAL);
+  });
+
+  it("prune never removes a hand-written key that merely looks generated (feedback_cafe12)", () => {
+    put("en", { feedback_cafe12: "Leave feedback", theme_bg_ffffff: "White", [STALE_KEY]: "Old headline text" });
+    writeMergedCatalogs(root, state(), config(), ["es"], { force: false, prune: true, live });
+    const en = read("en");
+    expect(en.feedback_cafe12).toBe("Leave feedback");
+    expect(en.theme_bg_ffffff).toBe("White");
+    expect(en).not.toHaveProperty(STALE_KEY); // genuinely Transia's (slug matches its text)
+  });
+
+  it("refuses to overwrite a catalog whose top level is not an object", () => {
+    writeFileSync(resolve(root, "locales", "es.json"), JSON.stringify(["keep", "me"]));
+    expect(() =>
+      writeMergedCatalogs(root, state(), config(), ["es"], { force: false, prune: false, live }),
+    ).toThrow(/top level|object/i);
+    expect(JSON.parse(readFileSync(resolve(root, "locales", "es.json"), "utf-8"))).toEqual(["keep", "me"]);
+  });
+
+  it("never replaces a non-string value at a Transia key, and keeps a __proto__ key", () => {
+    writeFileSync(resolve(root, "locales", "en.json"), `{"${KEY}": {"custom": true}, "__proto__": "proto copy"}`);
+    writeMergedCatalogs(root, state(), config(), ["es"], { force: false, prune: false, live });
+    const raw = readFileSync(resolve(root, "locales", "en.json"), "utf-8");
+    expect(JSON.parse(raw)[KEY]).toEqual({ custom: true });
+    expect(raw).toContain(`"__proto__": "proto copy"`);
+  });
 });

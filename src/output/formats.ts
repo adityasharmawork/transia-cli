@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import type { TransiaState, TransiaConfig } from "../state/schema.js";
-import { generateKey } from "../utils/crypto.js";
+import { generateKey, isGeneratedKeyFor } from "../utils/crypto.js";
 import { readCatalogFiles } from "./reader.js";
 import { mergeCatalogs, type MergeOptions } from "./merge.js";
 import { writeOutputFiles } from "./writer.js";
@@ -85,6 +85,12 @@ export interface WriteMergedOptions extends Omit<MergeOptions, "liveKeys"> {
    * and defines which Transia keys are still live for `prune`.
    */
   live?: Map<string, string>;
+  /**
+   * Keys referenced in source as translator-call arguments (`t("key")`). After
+   * `apply`, an applied string is no longer EXTRACTED (it's a t() call now) but
+   * is still live — prune must keep it (R2a review).
+   */
+  referenced?: Set<string>;
 }
 
 export function writeMergedCatalogs(
@@ -104,7 +110,7 @@ export function writeMergedCatalogs(
 
   let liveKeys: Set<string> | undefined;
   if (opts.live) {
-    liveKeys = new Set();
+    liveKeys = new Set(opts.referenced ?? []);
     const source = generated.get(config.sourceLocale)!;
     for (const [hash, original] of opts.live) {
       const key = generateKey(original, hash);
@@ -113,10 +119,19 @@ export function writeMergedCatalogs(
     }
   }
 
+  // A key is Transia's only if it is exactly generateKey(its source text).
+  const sourceText = (key: string): string | undefined =>
+    generated.get(config.sourceLocale)?.[key] ?? existing.get(config.sourceLocale)?.[key];
+  const isOwnedKey = (key: string): boolean => {
+    const text = sourceText(key);
+    return text !== undefined && isGeneratedKeyFor(key, text);
+  };
+
   const merged = mergeCatalogs(existing, generated, {
     force: opts.force,
     prune: opts.prune,
     liveKeys,
+    isOwnedKey,
   });
 
   const out: OutputFile[] = [];
@@ -128,6 +143,9 @@ export function writeMergedCatalogs(
     const tree = structuredClone(files.get(locale)?.raw ?? {});
     for (const [key, value] of Object.entries(after)) {
       if (before[key] !== value) {
+        // Never replace a non-string the user put at this key (the flat view
+        // only sees strings, so it looks absent) — even with --force.
+        if (format === "next-intl" && Object.hasOwn(tree, key) && typeof tree[key] !== "string") continue;
         setEntry(tree, key, format === "i18next" ? toI18nextInterp(value) : value, format);
       }
     }
@@ -183,9 +201,9 @@ function deleteEntry(tree: Record<string, unknown>, key: string, format: OutputF
 
 /** Deterministic output: sort top-level keys; nested objects keep the author's order. */
 function sortTopLevel(tree: Record<string, unknown>): Record<string, unknown> {
-  const sorted: Record<string, unknown> = {};
-  for (const key of Object.keys(tree).sort()) sorted[key] = tree[key];
-  return sorted;
+  // fromEntries defines OWN properties, so a "__proto__" key stays a key instead
+  // of setting the prototype (and being dropped from the output).
+  return Object.fromEntries(Object.keys(tree).sort().map((k) => [k, tree[k]]));
 }
 
 /**

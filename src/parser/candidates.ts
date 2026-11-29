@@ -934,6 +934,18 @@ export interface RecordOptions {
    * suffixes. Off → the branches fall back to per-string `conditional`. Default on.
    */
   plural?: boolean;
+  /**
+   * Collector: receives every string literal passed as the FIRST argument of a
+   * call (`t("key")`, `t.rich("key", …)`, `tNav("key")`). These are keys still
+   * referenced in source — e.g. strings already applied — so `--prune` keeps
+   * them. Over-inclusion only keeps more keys (the safe direction).
+   */
+  referencedKeys?: Set<string>;
+  /**
+   * Collector: receives a message when the file fails to parse (fatally or with
+   * recovered errors). A file whose strings may be missing must block `--prune`.
+   */
+  errors?: string[];
 }
 
 export function recordCandidates(
@@ -964,10 +976,14 @@ export function recordCandidates(
       errorRecovery: true,
     });
   } catch (error) {
-    logger.warn(
-      `Failed to parse ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    const message = `Failed to parse ${filePath}: ${error instanceof Error ? error.message : String(error)}`;
+    logger.warn(message);
+    opts.errors?.push(message);
     return candidates;
+  }
+  const recovered = (ast as any).errors as Array<{ message: string }> | undefined;
+  if (recovered && recovered.length > 0) {
+    opts.errors?.push(`Parse errors in ${filePath}: ${recovered[0].message}`);
   }
 
   const contextComments = collectContextComments(ast.comments);
@@ -1044,6 +1060,12 @@ export function recordCandidates(
   }
 
   traverse(ast, {
+    CallExpression(path: any) {
+      if (!opts.referencedKeys) return;
+      const first = path.node.arguments?.[0];
+      if (first?.type === "StringLiteral") opts.referencedKeys.add(first.value);
+    },
+
     JSXElement(path: any) {
       recordRunVisitor(path);
     },
