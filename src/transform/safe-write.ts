@@ -126,7 +126,7 @@ export interface UndoResult {
 
 /**
  * Undo the most recent `apply`: restore its backup set, then archive the set
- * under `.transia-backup/.undone/` so the next undo walks back to the apply
+ * under `.transia-backup/apply/.undone/` so the next undo walks back to the apply
  * before it (re-running used to re-restore the same set and clobber edits made
  * in between). A file whose content no longer matches what that apply wrote has
  * been edited since — it is skipped and reported, never overwritten; its

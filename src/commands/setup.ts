@@ -11,7 +11,7 @@ import {
   renameSync,
   statSync,
 } from "node:fs";
-import { resolve, relative, dirname } from "node:path";
+import { resolve, relative, dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import ora from "ora";
 import chalk from "chalk";
@@ -191,8 +191,19 @@ function setupNextIntl(
       ["ts", "js", "mjs"].map((ext) => resolve(projectRoot, dir, `${base}.${ext}`)),
     ),
   );
+  // A project with app/[locale] is in SEO prefix mode: its middleware/proxy is
+  // what makes those routes work — removing it would 404 every page.
+  const hasLocaleSegment = ["app", join("src", "app")].some((d) =>
+    existsSync(resolve(projectRoot, d, "[locale]")),
+  );
   for (const mw of middlewareCandidates) {
     if (!existsSync(mw)) continue;
+    if (hasLocaleSegment) {
+      skipped.push(
+        `${rel(mw)} kept — this project routes through app/[locale] (SEO prefix mode). Run \`transia setup --seo\` (or set "routing": "prefix") instead of cookie mode.`,
+      );
+      continue;
+    }
     const mwSrc = readFileSync(mw, "utf-8");
     // Audit BS-2: only a PURE next-intl prefix middleware is removed. A substring
     // match also hit Supabase's createMiddlewareClient / combined auth middleware
@@ -334,9 +345,17 @@ function isNextIntlMiddlewareImport(source: string): boolean {
     source === "next-intl" ||
     source === "next-intl/routing" ||
     source === "next/server" ||
-    // the routing / (next-intl v3) config module, with or without an extension
-    /(^|\/)(i18n\/)?(routing|config)(\.[cm]?[jt]sx?)?$/.test(source)
+    // the routing / navigation module, with or without an extension
+    /(^|\/)(i18n\/)?(routing|navigation)(\.[cm]?[jt]sx?)?$/.test(source) ||
+    // next-intl v3's locale config — only as a RELATIVE module, never an alias
+    // like "@/lib/config" (which could be anything)
+    /^\.{1,2}\/(i18n\/)?config(\.[cm]?[jt]sx?)?$/.test(source)
   );
+}
+
+function unwrapTs(node: any): any {
+  while (node && (node.type === "TSAsExpression" || node.type === "TSSatisfiesExpression")) node = node.expression;
+  return node;
 }
 
 /** Plain data only — literals, references, objects/arrays of them. No calls, no functions. */
@@ -357,7 +376,9 @@ function isPlainData(node: any): boolean {
       return node.elements.every((e: any) => e !== null && isPlainData(e));
     case "ObjectExpression":
       return node.properties.every(
-        (p: any) => p.type === "ObjectProperty" && !p.computed && isPlainData(p.value),
+        (p: any) =>
+          (p.type === "ObjectProperty" && !p.computed && isPlainData(p.value)) ||
+          (p.type === "SpreadElement" && isPlainData(p.argument)),
       );
     case "TSAsExpression":
     case "TSSatisfiesExpression":
@@ -387,6 +408,8 @@ function isPureNextIntlMiddleware(src: string): boolean {
   for (const stmt of ast.program.body) {
     if (stmt.type !== "ImportDeclaration") continue;
     if (!isNextIntlMiddlewareImport(stmt.source.value)) return false;
+    // A side-effect import (`import "./env"`) runs user code — not pure.
+    if (stmt.specifiers.length === 0 && !stmt.source.value.startsWith("next-intl")) return false;
     if (stmt.source.value === "next-intl/middleware") {
       const def = stmt.specifiers.find((s: any) => s.type === "ImportDefaultSpecifier");
       if (def) createMiddlewareName = def.local.name;
@@ -426,7 +449,11 @@ function isPureNextIntlMiddleware(src: string): boolean {
       const onlyPlainConfig =
         d?.type === "VariableDeclaration" &&
         d.declarations.every(
-          (v: any) => v.id.type === "Identifier" && v.id.name === "config" && v.init?.type === "ObjectExpression" && isPlainData(v.init),
+          (v: any) =>
+            v.id.type === "Identifier" &&
+            v.id.name === "config" &&
+            unwrapTs(v.init)?.type === "ObjectExpression" &&
+            isPlainData(v.init),
         );
       if (onlyPlainConfig) continue;
       return false;
@@ -605,6 +632,24 @@ export function setupNextIntlPrefix(
         ExitCode.GENERAL_ERROR,
         "--move needs a clean git tree (so it can roll back). Commit or stash your changes and re-run.",
       );
+    }
+    // A move target that already exists would make `git mv` nest the route. Refuse
+    // HERE — before any scaffold is written — so the tree stays clean for the
+    // re-run the message asks for (R2b re-review).
+    const appRel = existsSync(resolve(projectRoot, "src", "app")) ? "src/app" : "app";
+    const appAbsPre = resolve(projectRoot, appRel);
+    if (existsSync(appAbsPre)) {
+      const pre = computeMovePlan(
+        readdirSync(appAbsPre, { withFileTypes: true }).map((d) => ({ name: d.name, isDir: d.isDirectory() })),
+        appRel,
+      );
+      const collisions = pre.moves.filter((m) => existsSync(resolve(projectRoot, m.to)));
+      if (collisions.length > 0) {
+        throw new TransiaError(
+          ExitCode.GENERAL_ERROR,
+          `--move aborted: ${collisions.map((m) => m.to).join(", ")} already exists. Merge those routes by hand, then re-run.`,
+        );
+      }
     }
   }
 

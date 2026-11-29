@@ -181,7 +181,7 @@ export async function applyCommand(
     if (skipped.length > 0) {
       logger.warn(
         `Left ${skipped.length} file(s) alone because they were edited after that apply ` +
-          `(their originals are kept in .transia-backup/.undone/): ${skipped.join(", ")}`,
+          `(their originals are kept in .transia-backup/apply/.undone/): ${skipped.join(", ")}`,
       );
     }
     return;

@@ -302,11 +302,27 @@ describe("R2b review — reset --output edge cases", () => {
     }
   });
 
-  it("does not crash when output.path is a file", async () => {
+  it("refuses a file output.path before deleting anything (state survives)", async () => {
     writeFileSync(join(root, "transia.config.json"), JSON.stringify(baseConfig("messages.json")));
     writeFileSync(join(root, "messages.json"), "{}\n");
-    await expect(resetCommand(root, { confirm: true, output: true })).rejects.toThrow(/directory/i);
+    writeFileSync(join(root, ".transia-state.json"), "{}\n");
+    await expect(resetCommand(root, { confirm: true, output: true })).rejects.toThrow(/Refusing/);
     expect(existsSync(join(root, "messages.json"))).toBe(true);
+    expect(existsSync(join(root, ".transia-state.json"))).toBe(true);
+  });
+
+  it("refuses when a PARENT segment of output.path is a symlink out of the project", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "transia-outside2-"));
+    try {
+      mkdirSync(join(outside, "messages"));
+      writeFileSync(join(outside, "messages", "en.json"), "{}\n");
+      symlinkSync(outside, join(root, "shared"));
+      writeFileSync(join(root, "transia.config.json"), JSON.stringify(baseConfig("shared/messages")));
+      await expect(resetCommand(root, { confirm: true, output: true })).rejects.toThrow(/Refusing/);
+      expect(existsSync(join(outside, "messages", "en.json"))).toBe(true);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });
 
@@ -329,5 +345,53 @@ describe("R2b review — --move refuses when a target already exists", () => {
     expect(() => setupNextIntlPrefix(root, config, "npm", { move: true }, () => true)).toThrow(/already exists/i);
     expect(existsSync(join(root, "app", "about", "page.tsx"))).toBe(true);
     expect(existsSync(join(root, "app", "[locale]", "about", "about"))).toBe(false);
+  });
+});
+
+describe("R2b re-review — setup never breaks an SEO-mode project", () => {
+  it("cookie-mode setup keeps proxy.ts/middleware.ts when app/[locale] exists", async () => {
+    writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { next: "16.1.6", "next-intl": "4.0.0" } }));
+    writeFileSync(join(root, "transia.config.json"), JSON.stringify(baseConfig()));
+    writeFileSync(join(root, "next.config.ts"), `const nextConfig = {};\nexport default nextConfig;\n`);
+    mkdirSync(join(root, "app", "[locale]"), { recursive: true });
+    writeFileSync(join(root, "app", "[locale]", "layout.tsx"), `export default function L({ children }: any) { return (<html><body>{children}</body></html>); }`);
+    const proxy = `import createMiddleware from "next-intl/middleware";\nimport { routing } from "./i18n/routing";\nexport default createMiddleware(routing);\n`;
+    writeFileSync(join(root, "proxy.ts"), proxy);
+    await setupCommand(root, {});
+    expect(readFileSync(join(root, "proxy.ts"), "utf-8")).toBe(proxy);
+  });
+
+  it("keeps a middleware with a side-effect import (e.g. env validation)", async () => {
+    writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { next: "15.0.0", "next-intl": "3.0.0" } }));
+    writeFileSync(join(root, "transia.config.json"), JSON.stringify(baseConfig()));
+    writeFileSync(join(root, "next.config.ts"), `const nextConfig = {};\nexport default nextConfig;\n`);
+    mkdirSync(join(root, "app"), { recursive: true });
+    writeFileSync(join(root, "app", "layout.tsx"), `export default function RootLayout({ children }: any) {\n  return (<html><body>{children}</body></html>);\n}\n`);
+    const mw = `import "@/lib/config";\nimport createMiddleware from "next-intl/middleware";\nimport { routing } from "./i18n/routing";\nexport default createMiddleware(routing);\n`;
+    writeFileSync(join(root, "middleware.ts"), mw);
+    await setupCommand(root, {});
+    expect(readFileSync(join(root, "middleware.ts"), "utf-8")).toBe(mw);
+  });
+});
+
+describe("R2b re-review — --move collision leaves the tree untouched", () => {
+  it("refuses before writing any scaffold", () => {
+    const git = (args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
+    writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { next: "16.1.6", "next-intl": "4.0.0" } }));
+    writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { paths: { "@/*": ["./*"] } } }));
+    writeFileSync(join(root, "next.config.ts"), `const nextConfig = {};\nexport default nextConfig;\n`);
+    mkdirSync(join(root, "app", "[locale]", "about"), { recursive: true });
+    mkdirSync(join(root, "app", "about"), { recursive: true });
+    writeFileSync(join(root, "app", "layout.tsx"), `export default function L({ children }: any) { return (<html lang="en"><body>{children}</body></html>); }`);
+    writeFileSync(join(root, "app", "about", "page.tsx"), `export default function A(){ return <h1>About</h1>; }`);
+    writeFileSync(join(root, "app", "[locale]", "about", "page.tsx"), `export default function A2(){ return <h1>About 2</h1>; }`);
+    git(["init", "-q"]);
+    git(["config", "user.email", "t@example.com"]);
+    git(["config", "user.name", "t"]);
+    git(["add", "-A"]);
+    git(["commit", "-qm", "init"]);
+    const config = { ...baseConfig(), routing: "prefix" } as unknown as TransiaConfig;
+    expect(() => setupNextIntlPrefix(root, config, "npm", { move: true }, () => true)).toThrow(/already exists/i);
+    expect(execFileSync("git", ["status", "--porcelain"], { cwd: root }).toString()).toBe("");
   });
 });

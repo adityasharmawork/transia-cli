@@ -1,4 +1,4 @@
-import { existsSync, unlinkSync, readdirSync, rmdirSync, lstatSync } from "node:fs";
+import { existsSync, unlinkSync, readdirSync, rmdirSync, lstatSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import chalk from "chalk";
 import { loadConfig } from "../state/manager.js";
@@ -38,6 +38,25 @@ function deleteLocaleFiles(
   }
   removeIfEmpty(outputDir);
   return deleted;
+}
+
+/**
+ * True only for a tag that is a real language (fr, pt-BR, zh-Hant) — not an
+ * ordinary file name like api/app/ui/nav, which would invite deleting real
+ * message files (R2b re-review).
+ */
+function isRealLocaleTag(tag: string): boolean {
+  try {
+    const [canonical] = Intl.getCanonicalLocales(tag);
+    const lang = new Intl.Locale(canonical).language;
+    // 3-letter language codes collide with ordinary words (nav = Navajo), so
+    // only accept them with a region/script subtag (yue-HK).
+    if (lang.length !== 2 && !canonical.includes("-")) return false;
+    const name = new Intl.DisplayNames(["en"], { type: "language", fallback: "none" }).of(lang);
+    return typeof name === "string" && name.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 export async function resetCommand(
@@ -96,6 +115,14 @@ export async function resetCommand(
             `Refusing to delete translation files in "${outputPath}": it is ${st.isSymbolicLink() ? "a symlink" : "not a directory"}. Point output.path at a real directory inside the project.`,
           );
         }
+        // A symlink in a PARENT segment (shared/ -> elsewhere) also escapes.
+        const realRoot = realpathSync(projectRoot);
+        if (!isInsideProject(realRoot, realpathSync(dir))) {
+          throw new TransiaError(
+            ExitCode.CONFIG_ERROR,
+            `Refusing to delete translation files in "${outputPath}": it resolves (through a symlink) to a directory outside the project.`,
+          );
+        }
       }
       outputPlan = { dir, path: outputPath, config };
     }
@@ -128,9 +155,13 @@ export async function resetCommand(
     // Locales dropped from the config aren't deleted (we can't be sure they're
     // ours) — but say so instead of leaving them silently.
     if (existsSync(dir)) {
-      const leftovers = readdirSync(dir).filter((n) =>
-        config.output.format === "next-intl" ? /^[A-Za-z]{2,3}(-[A-Za-z0-9]+)*\.json$/.test(n) : false,
-      );
+      const leftovers = readdirSync(dir).filter((n) => {
+        const tag =
+          config.output.format === "next-intl"
+            ? n.endsWith(".json") ? n.slice(0, -5) : null
+            : existsSync(join(dir, n, "translation.json")) ? n : null;
+        return tag !== null && isRealLocaleTag(tag);
+      });
       if (leftovers.length > 0) {
         logger.warn(
           `Kept ${leftovers.join(", ")} in ${path}/ — not a configured locale. Delete by hand if it's a removed locale.`,
