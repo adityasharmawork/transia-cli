@@ -14,7 +14,11 @@ export type CandidateRole =
   | "jsx-attr"
   | "jsx-expr-string"
   | "conditional"
-  | "template";
+  | "template"
+  // A run of sibling JSX children — text interleaved with simple `{expr}`
+  // interpolations — joined into ONE ICU message (e.g. `Welcome back, {userName}!`).
+  // Carries `interpolations`; applied as `{t("key", { name: expr })}`. (F5)
+  | "jsx-compound";
 
 /**
  * A single translatable site in a source file, identified by its exact byte
@@ -306,6 +310,188 @@ function enclosingComponentPath(path: any): string {
   return fallback;
 }
 
+/**
+ * Render a single JSXText node to the string React actually displays — a port of
+ * Babel's `cleanJSXElementLiteralChild`: split on newlines, drop whitespace-only
+ * lines, trim whitespace adjacent to a newline, and join the surviving lines with
+ * a single space. Same-line leading/trailing spaces are preserved (significant
+ * between words); newline-only whitespace at a boundary collapses to NOTHING, not
+ * a space — so a message assembled from these matches the rendered output.
+ */
+function cleanJsxText(value: string): string {
+  const lines = value.split(/\r\n|\n|\r/);
+  let lastNonEmpty = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (/[^ \t]/.test(lines[i])) lastNonEmpty = i;
+  }
+  let out = "";
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].replace(/\t/g, " ");
+    if (i !== 0) line = line.replace(/^ +/, "");
+    if (i !== lines.length - 1) line = line.replace(/ +$/, "");
+    if (!line) continue;
+    if (i !== lastNonEmpty) line += " ";
+    out += line;
+  }
+  return out;
+}
+
+/**
+ * The placeholder name for a "simple" interpolation expression, or null when the
+ * expression is anything we won't turn into an ICU `{name}` value (a call, a
+ * ternary, a string literal, a computed member, etc.). Simple == a bare
+ * identifier (`userName`) or a dotted member (`user.firstName` → `firstName`).
+ */
+function simpleInterpName(expr: any): string | null {
+  if (!expr) return null;
+  if (expr.type === "Identifier") return expr.name;
+  if (
+    expr.type === "MemberExpression" &&
+    !expr.computed &&
+    expr.property?.type === "Identifier"
+  ) {
+    return expr.property.name;
+  }
+  return null;
+}
+
+interface RawInterp {
+  baseName: string;
+  exprStart: number;
+  exprEnd: number;
+}
+
+/**
+ * Assign each interpolation a placeholder name UNIQUE per distinct expression
+ * text. Interpolations with identical source text share one name (and one values
+ * entry — `{name} … {name}` → one `name:`). Distinct expressions that would
+ * collide on a base name (e.g. `sender.name` and `receiver.name` → both "name")
+ * are numbered (`name`, `name2`, …) so neither value is silently dropped at apply
+ * time. Returns per-occurrence `names` (to build the message) and the
+ * de-duplicated `interpolations` (one per unique name, first-occurrence order).
+ */
+function assignInterpNames(
+  raws: RawInterp[],
+  source: string,
+): { names: string[]; interpolations: NonNullable<Candidate["interpolations"]> } {
+  const nameByExpr = new Map<string, string>();
+  const used = new Set<string>();
+  const names: string[] = [];
+  const interpolations: NonNullable<Candidate["interpolations"]> = [];
+  for (const r of raws) {
+    const exprText = source.slice(r.exprStart, r.exprEnd);
+    let name = nameByExpr.get(exprText);
+    if (name === undefined) {
+      name = r.baseName;
+      for (let n = 2; used.has(name); n++) name = `${r.baseName}${n}`;
+      used.add(name);
+      nameByExpr.set(exprText, name);
+      interpolations.push({ name, exprStart: r.exprStart, exprEnd: r.exprEnd });
+    }
+    names.push(name);
+  }
+  return { names, interpolations };
+}
+
+interface CompoundRun {
+  message: string;
+  interpolations: NonNullable<Candidate["interpolations"]>;
+  start: number;
+  end: number;
+}
+
+/**
+ * If a JSX element/fragment's DIRECT children form a single translatable
+ * message — real text interleaved with simple `{identifier}`/`{member}`
+ * interpolations and NO nested elements — assemble it into one ICU message with
+ * `{name}` placeholders and return the overwrite span. Returns null otherwise:
+ *   - pure text (no interpolation) → the per-node JSXText path handles it;
+ *   - a nested JSX element present → rich text, deferred to F4;
+ *   - any non-simple expression (call/ternary/literal/…) → fall back, so we
+ *     never truncate differently than today or invent a bad placeholder.
+ * `{/* … *\/}` comment containers are ignored (neither counted nor disqualifying).
+ */
+function jsxCompoundRun(node: any, source: string): CompoundRun | null {
+  const children: any[] = node?.children ?? [];
+  if (children.length === 0) return null;
+
+  let exprCount = 0;
+  let translatableTextCount = 0;
+
+  for (const child of children) {
+    const t = child.type;
+    if (t === "JSXText") {
+      if (isTranslatableString(child.value.trim())) translatableTextCount++;
+      continue;
+    }
+    if (t === "JSXExpressionContainer") {
+      const expr = child.expression;
+      if (expr?.type === "JSXEmptyExpression") continue; // {/* comment */}
+      if (simpleInterpName(expr) === null) return null; // complex expr → not F5
+      exprCount++;
+      continue;
+    }
+    return null; // JSXElement / JSXFragment / spread / etc. → not F5
+  }
+
+  if (exprCount === 0) return null; // pure text → existing JSXText path
+  if (translatableTextCount === 0) return null; // only placeholders/punctuation
+
+  const isContent = (child: any): boolean => {
+    if (child.type === "JSXText") return child.value.trim().length > 0;
+    if (child.type === "JSXExpressionContainer")
+      return child.expression?.type !== "JSXEmptyExpression";
+    return false;
+  };
+  const firstIdx = children.findIndex(isContent);
+  let lastIdx = -1;
+  for (let i = children.length - 1; i >= 0; i--) {
+    if (isContent(children[i])) {
+      lastIdx = i;
+      break;
+    }
+  }
+  if (firstIdx < 0 || lastIdx < firstIdx) return null;
+
+  // Span: the first/last content child, trimming only the OUTER whitespace so
+  // surrounding indentation stays in the source, outside the `{t()}`.
+  const firstChild = children[firstIdx];
+  const lastChild = children[lastIdx];
+  const start =
+    firstChild.type === "JSXText"
+      ? firstChild.start + (firstChild.value.length - firstChild.value.trimStart().length)
+      : firstChild.start;
+  const end =
+    lastChild.type === "JSXText"
+      ? lastChild.end - (lastChild.value.length - lastChild.value.trimEnd().length)
+      : lastChild.end;
+
+  // Message: render each text node the way React does; expressions become
+  // `{name}` placeholders with names disambiguated by expression text.
+  const raws: RawInterp[] = [];
+  const tokens: Array<{ text: string } | { expr: true }> = [];
+  for (let i = firstIdx; i <= lastIdx; i++) {
+    const child = children[i];
+    if (child.type === "JSXText") {
+      tokens.push({ text: cleanJsxText(child.value) });
+    } else if (child.type === "JSXExpressionContainer") {
+      const expr = child.expression;
+      if (expr?.type === "JSXEmptyExpression") continue; // comment between words
+      raws.push({ baseName: simpleInterpName(expr)!, exprStart: expr.start, exprEnd: expr.end });
+      tokens.push({ expr: true });
+    }
+  }
+
+  const { names, interpolations } = assignInterpNames(raws, source);
+  let message = "";
+  let k = 0;
+  for (const tok of tokens) {
+    message += "text" in tok ? tok.text : `{${names[k++]}}`;
+  }
+
+  return { message, interpolations, start, end };
+}
+
 export function recordCandidates(source: string, filePath: string): Candidate[] {
   const candidates: Candidate[] = [];
 
@@ -365,10 +551,31 @@ export function recordCandidates(source: string, filePath: string): Candidate[] 
     });
   }
 
+  // Shared by the JSXElement and JSXFragment visitors: record a compound
+  // interpolation message (text + simple `{expr}` siblings) as one candidate.
+  function recordCompoundVisitor(path: any): void {
+    const run = jsxCompoundRun(path.node, source);
+    if (!run) return;
+    record(run.start, run.end, "jsx-compound", run.message, path, {
+      interpolations: run.interpolations,
+    });
+  }
+
   traverse(ast, {
+    JSXElement(path: any) {
+      recordCompoundVisitor(path);
+    },
+
+    JSXFragment(path: any) {
+      recordCompoundVisitor(path);
+    },
+
     JSXText(path: any) {
       const raw: string = path.node.value;
       if (!raw.trim()) return;
+      // Owned by a compound run (text + {expr}); the JSXElement/JSXFragment
+      // visitor records it as one message — don't also emit the fragment.
+      if (jsxCompoundRun(path.parent, source)) return;
       const leading = raw.length - raw.trimStart().length;
       const trailing = raw.length - raw.trimEnd().length;
       record(
@@ -421,21 +628,25 @@ export function recordCandidates(source: string, filePath: string): Candidate[] 
       const quasis = path.node.quasis;
       const expressions = path.node.expressions;
 
+      // Disambiguate names the same way the compound path does, so two distinct
+      // expressions sharing a leaf (e.g. `${a.id} / ${b.id}`) never collapse to
+      // one value at apply time.
+      const raws: RawInterp[] = expressions.map((expr: any, i: number) => ({
+        baseName:
+          expr.type === "Identifier"
+            ? expr.name
+            : expr.type === "MemberExpression" && expr.property?.type === "Identifier"
+              ? expr.property.name
+              : `expr${i}`,
+        exprStart: expr.start,
+        exprEnd: expr.end,
+      }));
+      const { names, interpolations } = assignInterpNames(raws, source);
+
       let fullText = "";
-      const interpolations: NonNullable<Candidate["interpolations"]> = [];
       for (let i = 0; i < quasis.length; i++) {
         fullText += quasis[i].value.cooked ?? quasis[i].value.raw;
-        if (i < expressions.length) {
-          const expr = expressions[i];
-          const name =
-            expr.type === "Identifier"
-              ? expr.name
-              : expr.type === "MemberExpression" && expr.property?.type === "Identifier"
-                ? expr.property.name
-                : `expr${i}`;
-          fullText += `{${name}}`;
-          interpolations.push({ name, exprStart: expr.start, exprEnd: expr.end });
-        }
+        if (i < expressions.length) fullText += `{${names[i]}}`;
       }
 
       record(path.node.start, path.node.end, "template", fullText, path, { interpolations });
