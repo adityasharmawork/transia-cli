@@ -266,4 +266,26 @@ export function Nav() {
     const once = run(pricing);
     expect(run(once)).toBe(once);
   });
+
+  it("a ternary inside a template's ${} no longer makes the whole file skip (overlap)", () => {
+    const src = "function A({ n }: any){ return <div><p>Hello there</p><p>{`${n} ${n === 1 ? \"item\" : \"items\"} selected`}</p></div>; }";
+    const out = run(src);
+    expect(out).not.toContain(">Hello there<"); // the rest of the file is still applied
+    expect(parseOk(out)).toBe(true);
+  });
+
+  it("honors includeAttributes on the apply path (extract/apply symmetry)", () => {
+    const src = `function A(){ return <Card blurb="A short summary" />; }`;
+    const known = new Set(
+      recordCandidates(src, "T.tsx").filter((c) => isLikelyUserFacing(c, [], ["blurb"])).map((c) => c.hash),
+    );
+    const withInclude = transformSource(src, "T.tsx", {
+      knownHashes: known,
+      format: "next-intl",
+      includeAttributes: ["blurb"],
+    }).output;
+    expect(withInclude).toMatch(/blurb=\{t\("[^"]+"\)\}/);
+    const without = transformSource(src, "T.tsx", { knownHashes: known, format: "next-intl" }).output;
+    expect(without).toBe(src);
+  });
 });

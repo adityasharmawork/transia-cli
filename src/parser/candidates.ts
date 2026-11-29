@@ -136,7 +136,9 @@ function deriveAutoContext(
   attribute: string | undefined,
   elementName: string | undefined,
 ): string | undefined {
-  if (role === "jsx-attr" && attribute) {
+  // Any role that feeds an attribute (bare, ternary, template) gets the
+  // attribute's hint — `title={c ? "Open" : "Close"}` is tooltip text, not a label.
+  if (attribute) {
     return ATTR_CONTEXT[attribute.toLowerCase()];
   }
   if (elementName) return ELEMENT_CONTEXT[elementName];
@@ -235,6 +237,13 @@ function literalSink(path: any): LiteralSink | null {
       // interpolated into the template's value — keep walking
     } else if (type === "SequenceExpression") {
       if (child.node !== node.expressions[node.expressions.length - 1]) return null;
+    } else if (type === "BinaryExpression") {
+      // String concatenation renders both operands ("Page " + n + " of " + total);
+      // any other operator (comparison, arithmetic) consumes the value.
+      if (node.operator !== "+") return null;
+    } else if (type === "TSAsExpression" && isConstAssertion(node)) {
+      // `"x" as const` — rewriting to `t(…) as const` is a TS error (TS1355).
+      return null;
     } else if (TRANSPARENT_WRAPPERS.has(type)) {
       // pass-through
     } else if (type === "JSXExpressionContainer") {
@@ -251,6 +260,11 @@ function literalSink(path: any): LiteralSink | null {
     parent = parent.parentPath;
   }
   return null;
+}
+
+function isConstAssertion(node: any): boolean {
+  const ann = node.typeAnnotation;
+  return ann?.type === "TSTypeReference" && ann.typeName?.type === "Identifier" && ann.typeName.name === "const";
 }
 
 function jsxAttrName(attr: any): string | undefined {
@@ -315,15 +329,19 @@ function isInsideSkippableCall(path: any): boolean {
 }
 
 function detectInsideComparison(path: any): boolean {
+  let child = path;
   let current = path.parentPath;
   while (current) {
     const node = current.node;
     if (node?.type === "BinaryExpression" && COMPARISON_OPERATORS.has(node.operator)) {
       return true;
     }
-    if (node?.type === "SwitchCase" && node.test) {
+    // Only the `case "x":` TEST is a comparison operand — JSX rendered in the
+    // case's body (`case "loading": return <p>Loading…</p>`) is copy (audit BP-1).
+    if (node?.type === "SwitchCase" && node.test && child.node === node.test) {
       return true;
     }
+    child = current;
     current = current.parentPath;
   }
   return false;
@@ -1062,6 +1080,15 @@ export function recordCandidates(
 
       const quasis = path.node.quasis;
       const expressions = path.node.expressions;
+
+      // A whitespace-only template (`${c ? "A" : "B"}`) is not a message — let the
+      // literals inside its ${} sink on their own. Otherwise the template OWNS its
+      // span: claim it so a literal inside ${} (`${n === 1 ? "item" : "items"}`) is
+      // not ALSO recorded — two overlapping edits made apply skip the whole file.
+      // Those literals travel inside the ICU argument value instead.
+      const staticText = quasis.map((q: any) => q.value.cooked ?? q.value.raw).join("");
+      if (staticText.trim().length === 0) return;
+      consumed.push([path.node.start, path.node.end]);
 
       // Disambiguate names the same way the compound path does, so two distinct
       // expressions sharing a leaf (e.g. `${a.id} / ${b.id}`) never collapse to

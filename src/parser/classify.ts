@@ -1,5 +1,5 @@
 import type { Candidate } from "./candidates.js";
-import { isExcludedAttribute } from "./attributes.js";
+import { isCopyAttribute } from "./attributes.js";
 
 /** Calls whose string arguments are styling tokens, never user copy. */
 const STYLING_CALLS = new Set(["cn", "clsx", "cva", "tw", "twMerge", "cx", "styled"]);
@@ -40,8 +40,9 @@ const PREDICATE_CALLS = new Set([
 
 /**
  * Decide whether a recorded candidate is user-facing copy that should be
- * translated. Policy (signed off): translate by DEFAULT (max coverage), and
- * reject only when the string is clearly not words —
+ * translated. The recorder already keeps only literals that RENDER (see
+ * literalSink in candidates.ts); among those, translate by default and reject
+ * when the string is clearly not words —
  *   1. it is an operand of a comparison (sentinel, not copy),
  *   2. it sits inside a styling helper (cn/clsx/cva/...),
  *   3. it is already inside a t()/getTranslations() call (idempotency),
@@ -64,7 +65,12 @@ export function isLikelyUserFacing(
   if (c.insideCall && PREDICATE_CALLS.has(c.insideCall)) return false;
   if (
     c.attribute !== undefined &&
-    isExcludedAttribute(c.attribute, excludeAttributes, includeAttributes, c.elementName)
+    !isCopyAttribute(
+      c.attribute,
+      c.elementName,
+      { exclude: excludeAttributes, include: includeAttributes },
+      c.sanitized,
+    )
   ) {
     return false;
   }

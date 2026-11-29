@@ -35,7 +35,7 @@ describe("isLikelyUserFacing", () => {
     expect(isLikelyUserFacing(mk({ insideCall: "t" }), [])).toBe(false);
   });
 
-  it("rejects a deny-listed attribute value", () => {
+  it("rejects a structural (non-copy) attribute value", () => {
     expect(isLikelyUserFacing(mk({ role: "jsx-attr", attribute: "className" }), [])).toBe(false);
     expect(isLikelyUserFacing(mk({ role: "jsx-attr", attribute: "href" }), [])).toBe(false);
   });

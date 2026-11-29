@@ -19,6 +19,7 @@ export const DEFAULT_COPY_ATTRIBUTES = new Set<string>([
   "aria-placeholder",
   "aria-valuetext",
   "aria-roledescription",
+  "xlink:title", // SVG tooltip text
   // Common copy props on design-system components.
   "description",
   "tooltip",
@@ -44,16 +45,28 @@ export interface AttributePolicy {
   exclude?: string[];
 }
 
+/**
+ * next/image (and similar image components) use `placeholder` as a loading mode
+ * ("blur" / "empty" / a data: URL), not as input hint text — translating it fails
+ * the type check (whole apply rolled back) or throws at runtime.
+ */
+const IMAGE_PLACEHOLDER_VALUE = /^(?:blur|empty)$|^data:image\//;
+
 /** True if this attribute's value is user-facing copy that should be translated. */
 export function isCopyAttribute(
   name: string,
   elementName?: string,
   policy: AttributePolicy = {},
+  value?: string,
 ): boolean {
   if (!name) return false;
   if (policy.exclude?.includes(name)) return false;
   if (policy.include?.includes(name)) return true;
   if (name === "content" && elementName && CONTENT_IS_METADATA.has(elementName)) return false;
+  if (name === "placeholder") {
+    if (elementName === "Image") return false;
+    if (value !== undefined && IMAGE_PLACEHOLDER_VALUE.test(value.trim())) return false;
+  }
   return DEFAULT_COPY_ATTRIBUTES.has(name);
 }
 

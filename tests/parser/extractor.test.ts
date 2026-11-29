@@ -27,7 +27,7 @@ describe("extractStringsFromSource (recorder + classifier)", () => {
     expect(originals()).toContain("Logo image");
   });
 
-  it("still excludes deny-listed/data-* attribute values", () => {
+  it("still excludes non-copy/data-* attribute values", () => {
     expect(originals()).not.toContain("skip-me");
   });
 

@@ -143,6 +143,61 @@ describe("render positions — real copy is still extracted", () => {
   });
 });
 
+describe("review follow-ups (Opus review of the render-positions PR)", () => {
+  it("#1 a template with static text owns its ${} strings (no overlapping sites)", () => {
+    const out = extracted(`<p>{\`\${n} \${n === 1 ? "item" : "items"} selected\`}</p>`);
+    expect(out).toContain("{n} {expr1} selected");
+    expect(out).not.toContain("item");
+    expect(out).not.toContain("items");
+  });
+
+  it("#1 a whitespace-only template is not a message; its rendered branches are", () => {
+    const out = extracted(`<p>{\`\${c ? "Alpha copy" : "Beta copy"}\`}</p>`);
+    expect(out).not.toContain("{expr0}");
+    expect(out).toEqual(expect.arrayContaining(["Alpha copy", "Beta copy"]));
+  });
+
+  it("#2 next/image placeholder values are not copy", () => {
+    const out = extracted(
+      `<Image src="/a.png" alt="Hero image" placeholder="blur" />
+      <img placeholder={c ? "empty" : "data:image/png;base64,AAAA"} />
+      <input placeholder="Search docs" />`,
+    );
+    expect(out).not.toContain("blur");
+    expect(out).not.toContain("empty");
+    expect(out).toEqual(expect.arrayContaining(["Hero image", "Search docs"]));
+  });
+
+  it("#3 string concatenation that renders is still extracted", () => {
+    const out = extracted(`<p>{"Page " + n + " of " + n}</p><img alt={"Photo of " + user.name} />`);
+    expect(out).toEqual(expect.arrayContaining(["Page", "of", "Photo of"]));
+  });
+
+  it("#3 concatenation into a non-copy attribute stays excluded", () => {
+    expect(extracted(`<p className={"btn " + c}>Go now</p>`)).not.toContain("btn");
+  });
+
+  it("#4 xlink:title is copy", () => {
+    expect(extracted(`<svg><use xlink:href="#home" xlink:title="Home icon" /></svg>`)).toEqual(["Home icon"]);
+  });
+
+  it("#6 an `as const` literal is not rewritten (t() as const would not type-check)", () => {
+    expect(extracted(`<p>{"Const copy" as const}</p>`)).not.toContain("Const copy");
+  });
+
+  it("#7 JSX under a switch case is translated; only the case test is a comparison", () => {
+    const src = `export function S({ s }: any) {
+  switch (s) {
+    case "loading": return <p title="Please wait">Loading your data</p>;
+    default: return <p>All good</p>;
+  }
+}`;
+    const out = extractStringsFromSource(src, "S.tsx", [], {}).strings.map((x) => x.original);
+    expect(out).toEqual(expect.arrayContaining(["Please wait", "Loading your data", "All good"]));
+    expect(out).not.toContain("loading");
+  });
+});
+
 describe("attribute policy is configurable", () => {
   it("apply.includeAttributes adds a custom copy prop", () => {
     const src = `<Card blurb="A short summary" variant="outline" />`;

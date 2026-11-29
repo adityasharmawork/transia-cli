@@ -127,7 +127,7 @@ transia status
 - **Strings that render** inside `{…}` — `{ok ? "Saved" : "Not saved"}`, `{user.name ?? "Guest"}`, `` {`Hi ${name}`} ``.
 - **Copy attributes only** (an allow-list, the same approach as other i18n compilers): `alt`, `title`, `placeholder`, `label`, `aria-label` (and the other text `aria-*`), plus common component copy props `description`, `tooltip`, `heading`, `subheading`, `subtitle`, `caption`, `message`, `helperText`, `emptyText`, `summary`, `content` (except on `<meta>`).
 
-Everything else is left untouched so it can never break your app in another locale: `className`, `href`, `type`, `id`, `data-*`, component props like `variant`/`size`/`side`, SVG attributes, and strings passed to functions or objects (`Intl.NumberFormat("en-US", { style: "currency" })`, `cn("…")`, existing `t("key")` calls). If one of your own components takes copy in another prop, add it to `apply.includeAttributes`.
+Everything else is left untouched, so structural values don't change in other locales: `className`, `href`, `type`, `id`, `data-*`, component props like `variant`/`size`/`side`, SVG attributes, next/image `placeholder="blur"`, and strings passed to functions or objects (`Intl.NumberFormat("en-US", { style: "currency" })`, `cn("…")`, existing `t("key")` calls). If one of your own components takes copy in another prop, add it to `apply.includeAttributes`; if a listed attribute isn't copy in your app, add it to `apply.excludeAttributes`. Not detected: copy passed through a helper call or object inside JSX (`{toast("Saved")}`, `options={[{ label: "Red" }]}`) or an array rendered as a child.
 
 ## CLI Commands
 
