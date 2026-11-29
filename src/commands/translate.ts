@@ -97,11 +97,12 @@ export async function translateCommand(
     for (const file of uniqueFiles) {
       const source = readFileSync(file, "utf-8");
       const relativePath = relative(projectRoot, file);
+      const nextIntl = config.output.format === "next-intl";
       const result = extractStringsFromSource(
         source,
         relativePath,
         config.apply?.excludeAttributes ?? [],
-        config.output.format === "next-intl", // rich-text joining is next-intl only
+        { richText: nextIntl, plural: nextIntl }, // rich text + ICU plurals are next-intl only
       );
 
       if (result.errors.length > 0) {
@@ -251,6 +252,7 @@ export async function translateCommand(
                   hash,
                   str.original,
                   translated,
+                  locale, // enables per-locale ICU plural-category checks
                 );
                 if (validation.valid) {
                   mergeTranslations(

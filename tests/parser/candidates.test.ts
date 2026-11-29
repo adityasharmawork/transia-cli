@@ -381,3 +381,93 @@ describe("recordCandidates — rich text with markup (F4)", () => {
     expect(c!.sanitized).toBe("agree to our<a>Terms</a>");
   });
 });
+
+describe("recordCandidates — ICU pluralization (F7)", () => {
+  // Exact-1 uses the `=1` selector (NOT the `one` keyword): `=== 1` means exactly 1
+  // in every locale, whereas CLDR `one` also matches 21/31/… in Russian etc.
+  const PLURAL_MSG = "{count, plural, =1 {1 item} other {# items}}";
+
+  it("converts a `count === 1 ? singular : plural` ternary into one ICU plural message", () => {
+    const src = `function A(){ const count=3; return <p>{count === 1 ? "1 item" : \`\${count} items\`}</p>; }`;
+    const cands = recordCandidates(src, "A.tsx");
+    const c = find(cands, PLURAL_MSG);
+    expect(c).toBeDefined();
+    expect(c!.role).toBe("plural");
+    expect(c!.interpolations?.[0].name).toBe("count");
+    expect(src.slice(c!.interpolations![0].exprStart, c!.interpolations![0].exprEnd)).toBe("count");
+    expect(src.slice(c!.start, c!.end)).toBe('count === 1 ? "1 item" : `${count} items`');
+    // the two branches are NOT also recorded as separate strings
+    expect(cands.find((x) => x.role === "conditional")).toBeUndefined();
+    expect(find(cands, "1 item")).toBeUndefined();
+  });
+
+  it("maps branches correctly for the `!== 1` form", () => {
+    const src = `function A(){ const count=3; return <p>{count !== 1 ? \`\${count} items\` : "1 item"}</p>; }`;
+    const c = find(recordCandidates(src, "A.tsx"), PLURAL_MSG);
+    expect(c).toBeDefined();
+    expect(c!.role).toBe("plural");
+  });
+
+  it("handles a member-expression count (value slices to the full expr, generic name)", () => {
+    const src = `function A(){ const items=[]; return <p>{items.length === 1 ? "1 item" : \`\${items.length} items\`}</p>; }`;
+    const c = find(recordCandidates(src, "A.tsx"), PLURAL_MSG);
+    expect(c).toBeDefined();
+    expect(c!.interpolations?.[0].name).toBe("count");
+    expect(src.slice(c!.interpolations![0].exprStart, c!.interpolations![0].exprEnd)).toBe(
+      "items.length",
+    );
+  });
+
+  it("handles the `1 === count` operand order", () => {
+    const src = `function A(){ const count=3; return <p>{1 === count ? "1 item" : \`\${count} items\`}</p>; }`;
+    const c = find(recordCandidates(src, "A.tsx"), PLURAL_MSG);
+    expect(c?.role).toBe("plural");
+  });
+
+  it("BAILS on a non-plural ternary with no count interpolation (falls back to conditional)", () => {
+    const src = `function A(){ const rank=1; return <p>{rank === 1 ? "Winner" : "Runner-up"}</p>; }`;
+    const cands = recordCandidates(src, "A.tsx");
+    expect(cands.find((x) => x.role === "plural")).toBeUndefined();
+    expect(find(cands, "Winner")).toBeDefined();
+    expect(find(cands, "Runner-up")).toBeDefined();
+  });
+
+  it("BAILS when a branch interpolates something other than the count", () => {
+    const src = `function A(){ const count=3,type='x'; return <p>{count === 1 ? "1 item" : \`\${count} \${type} items\`}</p>; }`;
+    const cands = recordCandidates(src, "A.tsx");
+    expect(cands.find((x) => x.role === "plural")).toBeUndefined();
+  });
+
+  it("does NOT form a plural when plural is disabled (i18next fallback)", () => {
+    const src = `function A(){ const count=3; return <p>{count === 1 ? "1 item" : \`\${count} items\`}</p>; }`;
+    const cands = recordCandidates(src, "A.tsx", { plural: false });
+    expect(cands.find((x) => x.role === "plural")).toBeUndefined();
+    // branches fall back to per-node extraction
+    expect(find(cands, "1 item")).toBeDefined();
+  });
+
+  it("uses `=1` so a value-1 special case stays exact-1 in every locale (not CLDR one)", () => {
+    // `one` would also match 21/31/… in Russian; `=1` means exactly 1 everywhere.
+    const src = `function A(){ const page=2; return <p>{page === 1 ? "First page" : \`Page \${page}\`}</p>; }`;
+    const c = find(recordCandidates(src, "A.tsx"), "{page, plural, =1 {First page} other {Page #}}");
+    expect(c).toBeDefined();
+    expect(c!.role).toBe("plural");
+    expect(c!.interpolations?.[0].name).toBe("page");
+  });
+
+  it("ICU-escapes a literal # in branch text so it is not read as the count", () => {
+    const src = `function A(){ const count=3; return <p>{count === 1 ? "1 #tag" : \`\${count} #tags\`}</p>; }`;
+    const c = find(
+      recordCandidates(src, "A.tsx"),
+      "{count, plural, =1 {1 '#'tag} other {# '#'tags}}",
+    );
+    expect(c).toBeDefined();
+    expect(c!.role).toBe("plural");
+  });
+
+  it("BAILS on loose equality (spec: strict === / !== only)", () => {
+    const src = `function A(){ const count=3; return <p>{count == 1 ? "1 item" : \`\${count} items\`}</p>; }`;
+    const cands = recordCandidates(src, "A.tsx");
+    expect(cands.find((x) => x.role === "plural")).toBeUndefined();
+  });
+});

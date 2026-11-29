@@ -52,3 +52,59 @@ describe("validateTranslation — placeholder & brace integrity", () => {
     expect(r.valid).toBe(false);
   });
 });
+
+describe("validateTranslation — ICU plural categories per target locale", () => {
+  const PLURAL_EN = "{count, plural, one {# item} other {# items}}";
+
+  it("errors when the translation is missing plural categories the locale requires", () => {
+    // Arabic needs zero/one/two/few/many/other — this only has one/other
+    const r = validateTranslation(
+      "k",
+      PLURAL_EN,
+      "{count, plural, one {# عنصر} other {# عناصر}}",
+      "ar",
+    );
+    expect(r.valid).toBe(false);
+    expect(r.errors.join(" ")).toMatch(/plural|categor/i);
+  });
+
+  it("accepts a complete set of the locale's plural categories", () => {
+    const ar =
+      "{count, plural, zero {لا شيء} one {# عنصر} two {عنصران} few {# عناصر} many {# عنصرًا} other {# عنصر}}";
+    const r = validateTranslation("k", PLURAL_EN, ar, "ar");
+    expect(r.valid).toBe(true);
+  });
+
+  it("accepts an other-only locale (Japanese)", () => {
+    const r = validateTranslation("k", PLURAL_EN, "{count, plural, other {# 個}}", "ja");
+    expect(r.valid).toBe(true);
+  });
+
+  it("errors when a plural message loses its plural structure entirely", () => {
+    const r = validateTranslation("k", PLURAL_EN, "algunos artículos", "es");
+    expect(r.valid).toBe(false);
+  });
+
+  it("skips plural-category checks for non-plural messages", () => {
+    const r = validateTranslation("k", "Hi {name}", "Hola {name}", "ar");
+    expect(r.valid).toBe(true);
+  });
+
+  it("recognizes a `=1`/other source (the F7 form) as a plural and still checks categories", () => {
+    const src = "{count, plural, =1 {1 item} other {# items}}";
+    const bad = validateTranslation(
+      "k",
+      src,
+      "{count, plural, =1 {# عنصر} other {# عناصر}}",
+      "ar",
+    );
+    expect(bad.valid).toBe(false); // missing zero/one/two/few/many for Arabic
+    const good = validateTranslation(
+      "k",
+      src,
+      "{count, plural, =1 {# عنصر} zero {لا} one {# عنصر} two {عنصران} few {# عناصر} many {# عنصرًا} other {# عنصر}}",
+      "ar",
+    );
+    expect(good.valid).toBe(true);
+  });
+});
