@@ -195,21 +195,69 @@ function resolveExplicitContext(
   return found;
 }
 
-function isInsideJSX(path: any): boolean {
-  let current = path;
-  while (current) {
-    const type = current.node?.type;
-    if (
-      type === "JSXElement" ||
-      type === "JSXFragment" ||
-      type === "JSXAttribute" ||
-      type === "JSXExpressionContainer"
-    ) {
-      return true;
+/** Where a literal's VALUE ends up: rendered as a JSX child, or fed to an attribute. */
+type LiteralSink = { kind: "child" } | { kind: "attr"; name: string | undefined };
+
+/** Transparent wrappers that pass their operand's value through unchanged. */
+const TRANSPARENT_WRAPPERS = new Set([
+  "ParenthesizedExpression",
+  "TSAsExpression",
+  "TSSatisfiesExpression",
+  "TSNonNullExpression",
+  "TSTypeAssertion",
+]);
+
+/**
+ * E2-4: follow a string/template literal UP through value-propagating edges only,
+ * and report where its value is consumed. Propagating edges:
+ *   - `?:` as consequent/alternate (never the test);
+ *   - `&&` right operand; `||` / `??` either operand;
+ *   - a template literal's interpolated expression (part of the template's value);
+ *   - the last expression of a sequence; TS/paren wrappers.
+ * The FIRST non-propagating ancestor decides: a JSX expression container (child or
+ * attribute) or a JSXAttribute → a sink; anything else — a call/`new` argument, an
+ * object property, an array element, a TS type, a comparison, an assignment —
+ * means the value is data/config, not rendered copy → null. Stopping at the
+ * nearest container keeps JSX nested inside callbacks working
+ * (`{items.map(i => <li title="Hi"/>)}` → "Hi" sinks into `title`).
+ */
+function literalSink(path: any): LiteralSink | null {
+  let child = path;
+  let parent = path.parentPath;
+  while (parent) {
+    const node = parent.node;
+    const type = node?.type;
+    if (type === "ConditionalExpression") {
+      if (child.node === node.test) return null;
+    } else if (type === "LogicalExpression") {
+      if (node.operator === "&&" && child.node === node.left) return null;
+    } else if (type === "TemplateLiteral") {
+      // interpolated into the template's value — keep walking
+    } else if (type === "SequenceExpression") {
+      if (child.node !== node.expressions[node.expressions.length - 1]) return null;
+    } else if (TRANSPARENT_WRAPPERS.has(type)) {
+      // pass-through
+    } else if (type === "JSXExpressionContainer") {
+      const owner = parent.parentPath?.node;
+      if (owner?.type === "JSXAttribute") return { kind: "attr", name: jsxAttrName(owner) };
+      if (owner?.type === "JSXElement" || owner?.type === "JSXFragment") return { kind: "child" };
+      return null;
+    } else if (type === "JSXAttribute") {
+      return { kind: "attr", name: jsxAttrName(node) };
+    } else {
+      return null;
     }
-    current = current.parentPath;
+    child = parent;
+    parent = parent.parentPath;
   }
-  return false;
+  return null;
+}
+
+function jsxAttrName(attr: any): string | undefined {
+  const n = attr?.name;
+  if (n?.type === "JSXIdentifier") return n.name;
+  if (n?.type === "JSXNamespacedName") return `${n.namespace.name}:${n.name.name}`;
+  return undefined;
 }
 
 function isInsideImport(path: any): boolean {
@@ -974,26 +1022,26 @@ export function recordCandidates(
       if (isConsumed(path.node)) return; // inside a joined run (e.g. a nested tag's attribute)
       if (isInsideImport(path)) return;
       if (isInsideSkippableCall(path)) return;
-      if (!isInsideJSX(path)) return;
+      // E2-4: only a literal whose value renders (or feeds an attribute) is a site.
+      const sink = literalSink(path);
+      if (!sink) return;
 
       const parent = path.parentPath;
       const parentType = parent?.node?.type;
       let role: CandidateRole = "jsx-expr-string";
-      let attribute: string | undefined;
+      // The OWNING attribute, however the value reaches it (bare, {"x"}, ternary,
+      // logical, template) — so the attribute allow-list applies to every role.
+      const attribute = sink.kind === "attr" ? sink.name : undefined;
       let attrExpressionContainer = false;
 
       if (parentType === "JSXAttribute") {
         role = "jsx-attr";
-        attribute =
-          typeof parent.node.name?.name === "string" ? parent.node.name.name : undefined;
       } else if (
         parentType === "JSXExpressionContainer" &&
         parent.parentPath?.node?.type === "JSXAttribute"
       ) {
         role = "jsx-attr";
         attrExpressionContainer = true;
-        const attrName = parent.parentPath.node.name?.name;
-        attribute = typeof attrName === "string" ? attrName : undefined;
       } else if (parentType === "ConditionalExpression") {
         role = "conditional";
       }
@@ -1008,7 +1056,9 @@ export function recordCandidates(
       if (isConsumed(path.node)) return; // inside a joined run
       if (isInsideSkippableCall(path)) return;
       if (path.parent?.type === "TaggedTemplateExpression") return;
-      if (!isInsideJSX(path)) return;
+      const sink = literalSink(path);
+      if (!sink) return;
+      const attribute = sink.kind === "attr" ? sink.name : undefined;
 
       const quasis = path.node.quasis;
       const expressions = path.node.expressions;
@@ -1034,7 +1084,10 @@ export function recordCandidates(
         if (i < expressions.length) fullText += `{${names[i]}}`;
       }
 
-      record(path.node.start, path.node.end, "template", fullText, path, { interpolations });
+      record(path.node.start, path.node.end, "template", fullText, path, {
+        interpolations,
+        attribute,
+      });
     },
   });
 

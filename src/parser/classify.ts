@@ -45,7 +45,8 @@ const PREDICATE_CALLS = new Set([
  *   1. it is an operand of a comparison (sentinel, not copy),
  *   2. it sits inside a styling helper (cn/clsx/cva/...),
  *   3. it is already inside a t()/getTranslations() call (idempotency),
- *   4. it is a deny-listed structural/technical attribute value.
+ *   4. it feeds an attribute that is not on the copy-attribute ALLOW-list
+ *      (E2-4) — whatever the role (bare value, ternary branch, template).
  *
  * The asymmetry that drives this: a false "yes" on a sentinel breaks control
  * flow in the translated locale (expensive, invisible); a false "no" merely
@@ -55,15 +56,15 @@ const PREDICATE_CALLS = new Set([
 export function isLikelyUserFacing(
   c: Candidate,
   excludeAttributes: string[] = [],
+  includeAttributes: string[] = [],
 ): boolean {
   if (c.insideComparison) return false;
   if (c.insideCall && STYLING_CALLS.has(c.insideCall)) return false;
   if (c.insideCall && TRANSLATION_CALLS.has(c.insideCall)) return false;
   if (c.insideCall && PREDICATE_CALLS.has(c.insideCall)) return false;
   if (
-    c.role === "jsx-attr" &&
-    c.attribute &&
-    isExcludedAttribute(c.attribute, excludeAttributes)
+    c.attribute !== undefined &&
+    isExcludedAttribute(c.attribute, excludeAttributes, includeAttributes, c.elementName)
   ) {
     return false;
   }

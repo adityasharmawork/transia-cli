@@ -102,7 +102,11 @@ export async function translateCommand(
         source,
         relativePath,
         config.apply?.excludeAttributes ?? [],
-        { richText: nextIntl, plural: nextIntl }, // rich text + ICU plurals are next-intl only
+        {
+          richText: nextIntl, // rich text + ICU plurals are next-intl only
+          plural: nextIntl,
+          includeAttributes: config.apply?.includeAttributes ?? [],
+        },
       );
 
       if (result.errors.length > 0) {

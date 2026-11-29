@@ -24,17 +24,19 @@ describe("recordCandidates", () => {
     expect(c!.attribute).toBe("alt");
   });
 
-  it("flags insideComparison for a literal compared with === but not for sibling copy", () => {
+  // E2-4 render positions: a comparison operand / call argument is never rendered,
+  // so it is not even recorded (previously recorded + rejected by the classifier).
+  it("does not record a literal compared with ===, but records the rendered sibling copy", () => {
     const src = `function A(){ return <div>{status === "active" ? "On" : "Off"}</div>; }`;
     const cands = recordCandidates(src, "A.tsx");
-    expect(find(cands, "active")?.insideComparison).toBe(true);
+    expect(find(cands, "active")).toBeUndefined();
     expect(find(cands, "On")?.insideComparison).toBe(false);
   });
 
-  it("records the enclosing call name for a string inside cn()", () => {
+  it("does not record a string passed to a call such as cn()", () => {
     const src = `function A(){ return <div>{cn("Save now")}</div>; }`;
     const cands = recordCandidates(src, "A.tsx");
-    expect(find(cands, "Save now")?.insideCall).toBe("cn");
+    expect(find(cands, "Save now")).toBeUndefined();
   });
 
   it("records template interpolation expression offsets", () => {

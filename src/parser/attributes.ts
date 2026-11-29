@@ -1,37 +1,72 @@
 /**
- * Attribute deny-list for the max-coverage policy: every JSX attribute value is
- * translatable EXCEPT structural/technical ones listed here (and data-*, on*,
- * and non-copy aria-*). Users can extend the list via
- * transia.config.json → apply.excludeAttributes.
+ * Attribute ALLOW-list (E2-4, user decision 2026-11-29 — the industry standard,
+ * matching Lingo.dev's compiler and eslint-plugin-i18next): only attributes that
+ * carry user-facing copy are translatable. Everything else — className, href,
+ * type, id, data-*, component props like variant/size/side, SVG geometry — is
+ * left untouched, whether it is written bare, as a ternary or as a template.
+ *
+ * Why an allow-list: a wrong "yes" on a structural value breaks the app in every
+ * translated locale (invisible in the source locale); a wrong "no" leaves one
+ * string untranslated, fixable with one config line (apply.includeAttributes).
  */
-export const DEFAULT_EXCLUDED_ATTRIBUTES = new Set<string>([
-  "className", "class", "id", "href", "src", "srcSet", "type", "key", "ref",
-  "role", "name", "htmlFor", "for", "style", "rel", "target", "method",
-  "action", "encType", "accept", "autoComplete", "autocomplete", "slot",
-  "itemProp", "itemType", "datatype", "property", "content", "httpEquiv",
-  "charSet", "dir", "lang", "value", "tabIndex", "tabindex", "pattern", "width",
-  "height", "maxLength", "maxlength", "minLength", "minlength",
-]);
-
-/** aria-* attributes that DO carry user-facing copy (everything else aria- is excluded). */
-const ARIA_ALLOWED = new Set<string>([
+export const DEFAULT_COPY_ATTRIBUTES = new Set<string>([
+  "alt",
+  "title",
+  "placeholder",
+  "label",
   "aria-label",
   "aria-description",
   "aria-placeholder",
   "aria-valuetext",
   "aria-roledescription",
+  // Common copy props on design-system components.
+  "description",
+  "tooltip",
+  "heading",
+  "subheading",
+  "subtitle",
+  "caption",
+  "message",
+  "helperText",
+  "emptyText",
+  "summary",
+  // `content` is copy on components (Tooltip/Popover) but not on <meta>.
+  "content",
 ]);
 
-/**
- * True if an attribute's value should NOT be translated.
- * Deny-list semantics: excluded only if it is structural/technical.
- */
-export function isExcludedAttribute(name: string, extra: string[] = []): boolean {
+/** Elements whose `content` attribute is metadata, not copy. */
+const CONTENT_IS_METADATA = new Set(["meta"]);
+
+export interface AttributePolicy {
+  /** Extra copy attributes to translate (config: apply.includeAttributes). */
+  include?: string[];
+  /** Attributes never to translate (config: apply.excludeAttributes); wins over include. */
+  exclude?: string[];
+}
+
+/** True if this attribute's value is user-facing copy that should be translated. */
+export function isCopyAttribute(
+  name: string,
+  elementName?: string,
+  policy: AttributePolicy = {},
+): boolean {
   if (!name) return false;
-  if (name.startsWith("data-")) return true;
-  if (/^on[A-Z]/.test(name)) return true; // event handlers: onClick, onChange, ...
-  if (name.startsWith("aria-")) return !ARIA_ALLOWED.has(name);
-  if (DEFAULT_EXCLUDED_ATTRIBUTES.has(name)) return true;
-  if (extra.includes(name)) return true;
-  return false;
+  if (policy.exclude?.includes(name)) return false;
+  if (policy.include?.includes(name)) return true;
+  if (name === "content" && elementName && CONTENT_IS_METADATA.has(elementName)) return false;
+  return DEFAULT_COPY_ATTRIBUTES.has(name);
+}
+
+/**
+ * True if an attribute's value should NOT be translated. Kept as the inverse of
+ * {@link isCopyAttribute} for existing callers.
+ */
+export function isExcludedAttribute(
+  name: string,
+  extra: string[] = [],
+  include: string[] = [],
+  elementName?: string,
+): boolean {
+  if (!name) return false;
+  return !isCopyAttribute(name, elementName, { exclude: extra, include });
 }
