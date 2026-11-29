@@ -3,8 +3,12 @@ import {
   copyFileSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
+  writeFileSync,
+  renameSync,
 } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { createHash } from "node:crypto";
+import { basename, dirname, join, relative, isAbsolute } from "node:path";
 import MagicString from "magic-string";
 import { createPatch } from "diff";
 import { parse } from "@babel/parser";
@@ -74,10 +78,33 @@ export function safeWriteFile(
   if (existsSync(absPath)) {
     mkdirSync(dirname(opts.backupPath), { recursive: true });
     copyFileSync(absPath, opts.backupPath);
+    // Record what apply wrote, so undo can tell whether the user has edited the
+    // file since — and refuse to overwrite those edits (audit BA-7).
+    writeFileSync(opts.backupPath + WRITTEN_SUFFIX, sha256(newSource));
   }
 
   writeFileAtomic.sync(absPath, newSource);
   return "written";
+}
+
+/** Sidecar next to each backup holding the sha256 of what apply wrote (BA-7). */
+export const WRITTEN_SUFFIX = ".transia-written";
+const UNDONE_DIR = ".undone";
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+/**
+ * Where to back up `file` inside `backupDir`, mirroring its path relative to the
+ * project — or null for a file outside the project root (an include glob like
+ * `../shared/**`), whose backup would escape the set and could land in the
+ * project tree (audit BA-7). Callers must skip such files.
+ */
+export function backupPathFor(projectRoot: string, backupDir: string, file: string): string | null {
+  const rel = relative(projectRoot, file);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+  return join(backupDir, rel);
 }
 
 function walkFiles(dir: string): string[] {
@@ -90,30 +117,69 @@ function walkFiles(dir: string): string[] {
   return out;
 }
 
+export interface UndoResult {
+  /** Files restored to their pre-apply content. */
+  restored: number;
+  /** Project-relative files left alone because they were edited after the apply. */
+  skipped: string[];
+}
+
 /**
- * Restore the most recent backup set, undoing the last `apply`.
- * Returns the number of files restored.
+ * Undo the most recent `apply`: restore its backup set, then archive the set
+ * under `.transia-backup/apply/.undone/` so the next undo walks back to the apply
+ * before it (re-running used to re-restore the same set and clobber edits made
+ * in between). A file whose content no longer matches what that apply wrote has
+ * been edited since — it is skipped and reported, never overwritten; its
+ * original stays recoverable in the archived set. (Audit BA-7.)
  */
-export function undoLatest(projectRoot: string): number {
-  const backupRoot = join(projectRoot, ".transia-backup");
-  if (!existsSync(backupRoot)) return 0;
+export function undoLatest(projectRoot: string, setDir?: string): UndoResult {
+  const result: UndoResult = { restored: 0, skipped: [] };
+  // Only `apply` writes here. setup's backups (timestamp sets, next-config/)
+  // live elsewhere under .transia-backup/ and are never undone by apply --undo —
+  // walking back into them re-installed a 404-causing middleware (R2b review).
+  const root = applyBackupRoot(projectRoot);
+  let target = setDir;
+  if (!target) {
+    if (!existsSync(root)) return result;
+    const sets = readdirSync(root, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith("."))
+      .map((e) => e.name)
+      .sort(); // ISO-like timestamps sort lexically → last is newest
+    if (sets.length === 0) return result;
+    target = join(root, sets[sets.length - 1]);
+  }
+  if (!existsSync(target)) return result;
 
-  const sets = readdirSync(backupRoot, { withFileTypes: true })
-    .filter((e) => e.isDirectory())
-    .map((e) => e.name)
-    .sort(); // ISO-like timestamps sort lexically → last is newest
-  if (sets.length === 0) return 0;
-
-  const latest = join(backupRoot, sets[sets.length - 1]);
-  let count = 0;
-  for (const file of walkFiles(latest)) {
-    const rel = relative(latest, file);
+  for (const file of walkFiles(target)) {
+    if (file.endsWith(WRITTEN_SUFFIX)) continue;
+    const rel = relative(target, file);
     const dest = join(projectRoot, rel);
+    const marker = file + WRITTEN_SUFFIX;
+    if (existsSync(marker)) {
+      // Deleted or edited since this apply → the user's change wins; skip it.
+      if (!existsSync(dest) || sha256(readFileSync(dest, "utf-8")) !== readFileSync(marker, "utf-8").trim()) {
+        result.skipped.push(rel);
+        continue;
+      }
+    }
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(file, dest);
-    count++;
+    result.restored++;
   }
-  return count;
+
+  // Archive so the next undo reaches the apply before this one. A unique name
+  // avoids ENOTEMPTY when a set with the same name was archived before.
+  const archive = join(root, UNDONE_DIR);
+  mkdirSync(archive, { recursive: true });
+  let dest = join(archive, basename(target));
+  if (existsSync(dest)) dest = `${dest}-${Date.now()}`;
+  renameSync(target, dest);
+  return result;
+}
+
+/** Where `apply` keeps its backup sets (one timestamped directory per run). */
+export function applyBackupRoot(projectRoot: string): string {
+  return join(projectRoot, ".transia-backup", "apply");
 }
 
 /** Unified diff for `--dry-run` output. */

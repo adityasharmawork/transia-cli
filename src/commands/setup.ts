@@ -7,11 +7,15 @@ import {
   unlinkSync,
   readdirSync,
   rmSync,
+  rmdirSync,
+  renameSync,
+  statSync,
 } from "node:fs";
-import { resolve, relative, dirname } from "node:path";
+import { resolve, relative, dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import ora from "ora";
 import chalk from "chalk";
+import { parse as parseModule } from "@babel/parser";
 import { loadConfig } from "../state/manager.js";
 import { logger } from "../utils/logger.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
@@ -34,7 +38,7 @@ import {
   metadataHelperModule,
   sitemapModule,
 } from "../setup/next-prefix.js";
-import { safeWriteFile } from "../transform/safe-write.js";
+import { safeWriteFile, WRITTEN_SUFFIX } from "../transform/safe-write.js";
 
 interface SetupOptions {
   verbose?: boolean;
@@ -180,13 +184,31 @@ function setupNextIntl(
   }
 
   // 2b. Remove a stale next-intl prefix middleware (it 404s in cookie mode).
-  for (const mw of [
-    resolve(projectRoot, "middleware.ts"),
-    resolve(projectRoot, "src", "middleware.ts"),
-  ]) {
+  // Next 16 renamed middleware to proxy (and setup --seo writes proxy.ts), so a
+  // switch back to cookie mode must look at both, in any JS/TS flavour.
+  const middlewareCandidates = ["", "src"].flatMap((dir) =>
+    ["middleware", "proxy"].flatMap((base) =>
+      ["ts", "js", "mjs"].map((ext) => resolve(projectRoot, dir, `${base}.${ext}`)),
+    ),
+  );
+  // A project with app/[locale] is in SEO prefix mode: its middleware/proxy is
+  // what makes those routes work — removing it would 404 every page.
+  const hasLocaleSegment = ["app", join("src", "app")].some((d) =>
+    existsSync(resolve(projectRoot, d, "[locale]")),
+  );
+  for (const mw of middlewareCandidates) {
     if (!existsSync(mw)) continue;
+    if (hasLocaleSegment) {
+      skipped.push(
+        `${rel(mw)} kept — this project routes through app/[locale] (SEO prefix mode). Run \`transia setup --seo\` (or set "routing": "prefix") instead of cookie mode.`,
+      );
+      continue;
+    }
     const mwSrc = readFileSync(mw, "utf-8");
-    if (mwSrc.includes("next-intl/middleware") || mwSrc.includes("createMiddleware")) {
+    // Audit BS-2: only a PURE next-intl prefix middleware is removed. A substring
+    // match also hit Supabase's createMiddlewareClient / combined auth middleware
+    // and silently disabled the app's auth protection.
+    if (isPureNextIntlMiddleware(mwSrc)) {
       backupAndRemove(mw);
       created.push(`${rel(mw)} (removed — cookie mode needs no middleware; backed up)`);
     } else {
@@ -298,6 +320,150 @@ function runNextBuild(projectRoot: string, pm: "pnpm" | "yarn" | "npm", verbose:
 }
 
 /**
+ * Move whatever is still at `to` back to `from` (files git didn't restore —
+ * e.g. git-ignored ones `git mv` carried along), merging into an existing `from`
+ * directory and never overwriting a file git already restored. Then drop `to`
+ * directories left empty.
+ */
+function moveBackLeftovers(to: string, from: string): void {
+  if (!existsSync(to)) return;
+  if (!existsSync(from)) {
+    mkdirSync(dirname(from), { recursive: true });
+    renameSync(to, from);
+    return;
+  }
+  if (statSync(to).isDirectory() && statSync(from).isDirectory()) {
+    for (const name of readdirSync(to)) moveBackLeftovers(resolve(to, name), resolve(from, name));
+    if (readdirSync(to).length === 0) rmdirSync(to);
+  }
+}
+
+/** Import sources a generated next-intl prefix middleware may use. */
+function isNextIntlMiddlewareImport(source: string): boolean {
+  return (
+    source === "next-intl/middleware" ||
+    source === "next-intl" ||
+    source === "next-intl/routing" ||
+    source === "next/server" ||
+    // the routing / navigation module, with or without an extension
+    /(^|\/)(i18n\/)?(routing|navigation)(\.[cm]?[jt]sx?)?$/.test(source) ||
+    // next-intl v3's locale config — only as a RELATIVE module, never an alias
+    // like "@/lib/config" (which could be anything)
+    /^\.{1,2}\/(i18n\/)?config(\.[cm]?[jt]sx?)?$/.test(source)
+  );
+}
+
+function unwrapTs(node: any): any {
+  while (node && (node.type === "TSAsExpression" || node.type === "TSSatisfiesExpression")) node = node.expression;
+  return node;
+}
+
+/** Plain data only — literals, references, objects/arrays of them. No calls, no functions. */
+function isPlainData(node: any): boolean {
+  if (!node) return false;
+  switch (node.type) {
+    case "StringLiteral":
+    case "NumericLiteral":
+    case "BooleanLiteral":
+    case "NullLiteral":
+    case "Identifier":
+      return true;
+    case "TemplateLiteral":
+      return node.expressions.length === 0;
+    case "MemberExpression":
+      return !node.computed && isPlainData(node.object);
+    case "ArrayExpression":
+      return node.elements.every((e: any) => e !== null && isPlainData(e));
+    case "ObjectExpression":
+      return node.properties.every(
+        (p: any) =>
+          (p.type === "ObjectProperty" && !p.computed && isPlainData(p.value)) ||
+          (p.type === "SpreadElement" && isPlainData(p.argument)),
+      );
+    case "TSAsExpression":
+    case "TSSatisfiesExpression":
+      return isPlainData(node.expression);
+    default:
+      return false;
+  }
+}
+
+/**
+ * True only for a middleware that does nothing but next-intl prefix routing (the
+ * file Transia's SEO mode writes, or the documented next-intl one): every import
+ * is next-intl / next/server / the routing module; the default export is
+ * `createMiddleware(<plain data>)` — directly or via `const m = createMiddleware(…)`
+ * — where `createMiddleware` is the default import from next-intl/middleware; and
+ * `export const config` is a plain object. Anything else (auth, redirects, a
+ * wrapper like `chain(…)`, code in config) means the file is the user's — keep it.
+ */
+function isPureNextIntlMiddleware(src: string): boolean {
+  let ast;
+  try {
+    ast = parseModule(src, { sourceType: "module", plugins: ["typescript", "jsx"] });
+  } catch {
+    return false;
+  }
+  let createMiddlewareName: string | null = null;
+  for (const stmt of ast.program.body) {
+    if (stmt.type !== "ImportDeclaration") continue;
+    if (!isNextIntlMiddlewareImport(stmt.source.value)) return false;
+    // A side-effect import (`import "./env"`) runs user code — not pure.
+    if (stmt.specifiers.length === 0 && !stmt.source.value.startsWith("next-intl")) return false;
+    if (stmt.source.value === "next-intl/middleware") {
+      const def = stmt.specifiers.find((s: any) => s.type === "ImportDefaultSpecifier");
+      if (def) createMiddlewareName = def.local.name;
+    }
+  }
+  if (!createMiddlewareName) return false;
+
+  const isNextIntlCall = (n: any): boolean =>
+    n?.type === "CallExpression" &&
+    n.callee.type === "Identifier" &&
+    n.callee.name === createMiddlewareName &&
+    n.arguments.every(isPlainData);
+
+  const middlewareBindings = new Set<string>();
+  let exportsDefault = false;
+  for (const stmt of ast.program.body) {
+    const s: any = stmt;
+    if (s.type === "ImportDeclaration") continue;
+    if (s.type === "VariableDeclaration") {
+      for (const v of s.declarations) {
+        if (v.id.type !== "Identifier") return false;
+        if (isNextIntlCall(v.init)) middlewareBindings.add(v.id.name);
+        else if (!isPlainData(v.init)) return false;
+      }
+      continue;
+    }
+    if (s.type === "ExportDefaultDeclaration") {
+      const d = s.declaration;
+      if (isNextIntlCall(d) || (d.type === "Identifier" && middlewareBindings.has(d.name))) {
+        exportsDefault = true;
+        continue;
+      }
+      return false;
+    }
+    if (s.type === "ExportNamedDeclaration") {
+      const d = s.declaration;
+      const onlyPlainConfig =
+        d?.type === "VariableDeclaration" &&
+        d.declarations.every(
+          (v: any) =>
+            v.id.type === "Identifier" &&
+            v.id.name === "config" &&
+            unwrapTs(v.init)?.type === "ObjectExpression" &&
+            isPlainData(v.init),
+        );
+      if (onlyPlainConfig) continue;
+      return false;
+    }
+    return false;
+  }
+  return exportsDefault;
+}
+
+/**
  * Guarded automated move of routes under app/[locale]/ (opt-in `--move`).
  * Requires a clean git tree, executes the move plan, transforms the moved root
  * layout, verifies with `next build`, and rolls everything back via git if the
@@ -338,6 +504,21 @@ function runGuardedMove(
   );
 
   const localeDir = resolve(appAbs, "[locale]");
+  // Audit BS-6: a partially migrated project may already have app/[locale]
+  // (computeMovePlan skips it). Rollback must never delete what it didn't create.
+  const localeDirExisted = existsSync(localeDir);
+  const writtenFiles: string[] = [];
+
+  // `git mv a b` NESTS a into b when b exists (app/[locale]/about/about), and a
+  // rollback merge would then move the user's own files around. Refuse up
+  // front, before touching anything (R2b review).
+  const collisions = plan.moves.filter((m) => existsSync(resolve(projectRoot, m.to)));
+  if (collisions.length > 0) {
+    throw new TransiaError(
+      ExitCode.GENERAL_ERROR,
+      `--move aborted: ${collisions.map((m) => m.to).join(", ")} already exists. Merge those routes by hand, then re-run.`,
+    );
+  }
 
   const rollback = (): void => {
     try {
@@ -345,18 +526,29 @@ function runGuardedMove(
     } catch {
       /* best effort */
     }
-    // Remove untracked scaffold artifacts and the (now re-emptied) [locale] dir.
-    // rmSync of the [locale] dir clears any untracked file left there (e.g. a
-    // freshly written template); we avoid `git clean` with a "[locale]" pathspec
-    // because the brackets are a glob character class, not a literal.
-    for (const p of scaffoldArtifacts) {
+    // `git mv` physically moved git-ignored files too; reset doesn't bring them
+    // back. Move anything still under a move target back to where it came from.
+    for (const m of [...plan.moves].reverse()) {
+      try {
+        moveBackLeftovers(resolve(projectRoot, m.to), resolve(projectRoot, m.from));
+      } catch (error) {
+        // Best effort: keep rolling back the rest, and say what's left over.
+        logger.warn(
+          `Rollback could not move ${m.to} back to ${m.from}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    // Remove untracked scaffold artifacts and files this run wrote. We avoid
+    // `git clean` with a "[locale]" pathspec because the brackets are a glob
+    // character class, not a literal.
+    for (const p of [...scaffoldArtifacts, ...writtenFiles]) {
       try {
         rmSync(p, { recursive: true, force: true });
       } catch {
         /* ignore */
       }
     }
-    rmSync(localeDir, { recursive: true, force: true });
+    if (!localeDirExisted) rmSync(localeDir, { recursive: true, force: true });
   };
 
   try {
@@ -383,6 +575,7 @@ function runGuardedMove(
       // No root layout existed; drop in the template so [locale] has one.
       const layoutPath = resolve(localeDir, "layout.tsx");
       writeFileSync(layoutPath, localeLayoutTemplate(layoutRoutingImport), "utf-8");
+      writtenFiles.push(layoutPath);
       created.push(`${appDirRel}/[locale]/layout.tsx`);
     }
 
@@ -439,6 +632,24 @@ export function setupNextIntlPrefix(
         ExitCode.GENERAL_ERROR,
         "--move needs a clean git tree (so it can roll back). Commit or stash your changes and re-run.",
       );
+    }
+    // A move target that already exists would make `git mv` nest the route. Refuse
+    // HERE — before any scaffold is written — so the tree stays clean for the
+    // re-run the message asks for (R2b re-review).
+    const appRel = existsSync(resolve(projectRoot, "src", "app")) ? "src/app" : "app";
+    const appAbsPre = resolve(projectRoot, appRel);
+    if (existsSync(appAbsPre)) {
+      const pre = computeMovePlan(
+        readdirSync(appAbsPre, { withFileTypes: true }).map((d) => ({ name: d.name, isDir: d.isDirectory() })),
+        appRel,
+      );
+      const collisions = pre.moves.filter((m) => existsSync(resolve(projectRoot, m.to)));
+      if (collisions.length > 0) {
+        throw new TransiaError(
+          ExitCode.GENERAL_ERROR,
+          `--move aborted: ${collisions.map((m) => m.to).join(", ")} already exists. Merge those routes by hand, then re-run.`,
+        );
+      }
     }
   }
 
@@ -545,7 +756,7 @@ export function setupNextIntlPrefix(
         created.push(`${relative(projectRoot, nextConfigPath)} (next-intl plugin added)`);
         // Track the backup so a --move rollback removes it too; otherwise the
         // untracked backup would leave the tree dirty and trap the next --move.
-        artifacts.push(backupPath);
+        artifacts.push(backupPath, backupPath + WRITTEN_SUFFIX);
       }
     } else if (!r.alreadyInstalled) {
       skipped.push(
