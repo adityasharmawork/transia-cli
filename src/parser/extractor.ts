@@ -39,8 +39,11 @@ export function extractStringsFromSource(
   source: string,
   filePath: string,
   excludeAttributes: string[] = [],
+  richText = true,
 ): ExtractionResult {
-  const candidates = recordCandidates(source, filePath);
+  // `richText` must match what `apply` uses (next-intl only) so the two agree on
+  // whether a run is one rich message or separate per-node strings.
+  const candidates = recordCandidates(source, filePath, { richText });
   const strings: ExtractedString[] = [];
   const seen = new Set<string>();
 

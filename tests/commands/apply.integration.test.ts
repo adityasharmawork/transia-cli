@@ -183,4 +183,19 @@ describe("apply transformSource — rich text with markup (F4)", () => {
     }).output;
     expect(second).toBe(first);
   });
+
+  it("does NOT emit t.rich for i18next projects (falls back to per-node t())", () => {
+    const src = `function A(){ return <p>Agree to our <a href="/terms">Terms</a> please</p>; }`;
+    // i18next has no t.rich; known hashes come from the per-node (non-rich) recording
+    const known = new Set(
+      recordCandidates(src, "T.tsx", { richText: false })
+        .filter((c) => isLikelyUserFacing(c, []))
+        .map((c) => c.hash),
+    );
+    const out = transformSource(src, "T.tsx", { knownHashes: known, format: "i18next" }).output;
+    expect(out).not.toContain(".rich(");
+    expect(out).toContain("useTranslation"); // react-i18next hook
+    expect(out).toMatch(/\{t\("[^"]+"\)\}/); // per-node t() calls instead
+    expect(parseOk(out)).toBe(true);
+  });
 });

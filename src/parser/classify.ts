@@ -9,7 +9,10 @@ const STYLING_CALLS = new Set(["cn", "clsx", "cva", "tw", "twMerge", "cx", "styl
  * "rich" / "markup" are next-intl message METHODS (`t.rich("key", …)`): the
  * nearest-call name for the key argument of a member call is the property, so we
  * list the method name to keep `apply` idempotent on its own `t.rich()` output
- * (works even when `t` was shadowed to `tTransia.rich(...)`).
+ * (works even when `t` was shadowed to `tTransia.rich(...)`). Tradeoff: a string
+ * inside an UNRELATED `.rich(...)`/`.markup(...)` call (some other library) is
+ * then left untranslated — an accepted false-negative (cheap: one untranslated
+ * string) over a false-positive that would re-wrap generated keys (corrupting).
  */
 const TRANSLATION_CALLS = new Set([
   "t",

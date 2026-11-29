@@ -351,6 +351,21 @@ describe("recordCandidates — rich text with markup (F4)", () => {
     expect(c!.richTags?.[0].elementName).toBe("Link");
   });
 
+  it("does NOT form a rich run when richText is disabled (i18next fallback)", () => {
+    const src = `function A(){ return <p>Agree to our <a href="/terms">Terms</a> please</p>; }`;
+    const cands = recordCandidates(src, "A.tsx", { richText: false });
+    expect(cands.find((x) => x.role === "jsx-rich")).toBeUndefined();
+    // falls back to per-node extraction — the inner pieces are recorded separately
+    expect(find(cands, "Terms")).toBeDefined();
+    expect(find(cands, "Agree to our")).toBeDefined();
+  });
+
+  it("still forms a rich run when richText is enabled explicitly", () => {
+    const src = `function A(){ return <p>Agree to our <a href="/terms">Terms</a> please</p>; }`;
+    const cands = recordCandidates(src, "A.tsx", { richText: true });
+    expect(cands.find((x) => x.role === "jsx-rich")).toBeDefined();
+  });
+
   it("drops a newline-only boundary between prose and an inline element (React parity)", () => {
     // `our\n<a>` renders with NO space in React; the message must match.
     const src = [

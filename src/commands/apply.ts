@@ -94,7 +94,10 @@ export function transformSource(
   opts: TransformOptions,
 ): TransformResult {
   const exclude = opts.excludeAttributes ?? [];
-  const candidates = recordCandidates(source, filePath);
+  // Rich-text joining (t.rich) is next-intl-only; i18next falls back to per-node.
+  const candidates = recordCandidates(source, filePath, {
+    richText: opts.format === "next-intl",
+  });
 
   let keep = candidates.filter(
     (c) => isLikelyUserFacing(c, exclude) && opts.knownHashes.has(c.hash),

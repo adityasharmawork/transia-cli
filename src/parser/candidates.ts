@@ -687,7 +687,24 @@ function contentRegion(node: any): [number, number] {
   return [node.openingElement.end, node.closingElement?.start ?? node.end];
 }
 
-export function recordCandidates(source: string, filePath: string): Candidate[] {
+/**
+ * Options for the recorder. `richText` toggles joining a run of prose + inline
+ * markup into one `jsx-rich` message (applied via next-intl `t.rich()`). It is
+ * next-intl-ONLY: react-i18next's `t` has no `.rich` method and its catalog can't
+ * carry `<tag>` syntax, so for `i18next` projects the caller disables it and the
+ * markup falls back to per-node extraction. Compound interpolation (F5) is valid
+ * in both formats and is never gated here. Defaults to on.
+ */
+export interface RecordOptions {
+  richText?: boolean;
+}
+
+export function recordCandidates(
+  source: string,
+  filePath: string,
+  opts: RecordOptions = {},
+): Candidate[] {
+  const richText = opts.richText ?? true;
   const candidates: Candidate[] = [];
 
   // Byte regions already claimed by a joined run (compound or rich). Every leaf
@@ -777,6 +794,7 @@ export function recordCandidates(source: string, filePath: string): Candidate[] 
       });
       return;
     }
+    if (!richText) return; // i18next has no t.rich → let the markup fall back to per-node
     const rich = jsxRichRun(path.node, source);
     if (rich) {
       consumed.push(contentRegion(path.node));
