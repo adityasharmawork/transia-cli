@@ -20,7 +20,30 @@ export function readCatalogs(
   format: OutputFormat,
   locales: string[],
 ): Map<string, Record<string, string>> {
-  const catalogs = new Map<string, Record<string, string>>();
+  const out = new Map<string, Record<string, string>>();
+  for (const [locale, file] of readCatalogFiles(outputPath, format, locales)) {
+    out.set(locale, file.flat);
+  }
+  return out;
+}
+
+export interface CatalogFile {
+  /**
+   * The parsed file exactly as written (nested namespaces, numbers, arrays, …).
+   * The writer starts from this so content Transia does not own survives (BT-1).
+   */
+  raw: Record<string, unknown>;
+  /** The string entries Transia merges over (i18next interpolation normalized). */
+  flat: Record<string, string>;
+}
+
+/** Read each locale file as both its raw JSON tree and its flat string view. */
+export function readCatalogFiles(
+  outputPath: string,
+  format: OutputFormat,
+  locales: string[],
+): Map<string, CatalogFile> {
+  const catalogs = new Map<string, CatalogFile>();
 
   for (const locale of locales) {
     const filePath =
@@ -29,7 +52,7 @@ export function readCatalogs(
         : resolve(outputPath, locale, "translation.json");
 
     if (!existsSync(filePath)) {
-      catalogs.set(locale, {});
+      catalogs.set(locale, { raw: {}, flat: {} });
       continue;
     }
 
@@ -45,13 +68,21 @@ export function readCatalogs(
       );
     }
 
+    // A non-object top level (array/primitive) isn't a catalog Transia can merge
+    // into — refuse rather than overwrite the user's content (R2a review).
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new TransiaError(
+        ExitCode.STATE_ERROR,
+        `Translation file "${filePath}" must contain a JSON object at the top level; refusing to overwrite it.`,
+      );
+    }
+    const raw = parsed as Record<string, unknown>;
     const flat =
       format === "next-intl"
-        ? toStringRecord(parsed)
-        : fromI18nextInterp(flattenCatalog(parsed as Record<string, unknown>));
+        ? toStringRecord(raw)
+        : fromI18nextInterp(flattenCatalog(raw));
 
-    catalogs.set(locale, flat);
-
+    catalogs.set(locale, { raw, flat });
   }
 
   return catalogs;

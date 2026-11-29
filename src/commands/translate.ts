@@ -9,10 +9,12 @@ import {
   loadState,
   saveState,
   detectDelta,
+  pruneRemovedStrings,
   mergeTranslations,
   type ExtractedString as StateExtractedString,
 } from "../state/manager.js";
 import { extractStringsFromSource } from "../parser/extractor.js";
+import { scanReferencedKeys } from "../parser/referenced-keys.js";
 import { createProvider } from "../ai/provider.js";
 import type { AIProvider, TranslationRequest } from "../ai/provider.js";
 import { writeMergedCatalogs } from "../output/formats.js";
@@ -93,6 +95,7 @@ export async function translateCommand(
 
     const allExtracted = new Map<string, StateExtractedString>();
     let parseErrors = 0;
+    const parseErrorMessages: string[] = [];
 
     for (const file of uniqueFiles) {
       const source = readFileSync(file, "utf-8");
@@ -111,6 +114,7 @@ export async function translateCommand(
 
       if (result.errors.length > 0) {
         parseErrors += result.errors.length;
+        parseErrorMessages.push(...result.errors);
       }
 
       for (const str of result.strings) {
@@ -141,6 +145,31 @@ export async function translateCommand(
 
     const delta = detectDelta(allExtracted, state);
 
+    // Every string in source on THIS run: seeds the source catalog and scopes
+    // --prune to Transia keys whose source string is gone (audit BT-3/BT-4).
+    const live = new Map([...allExtracted].map(([hash, s]) => [hash, s.original]));
+    // A file that failed to parse contributed no strings, so pruning now would
+    // delete all of its translations. Refuse for this run (R2a review).
+    const prune = !!options.prune && parseErrors === 0;
+    if (options.prune && !prune) {
+      logger.warn(
+        `--prune skipped: ${parseErrors} file(s) could not be parsed, so their strings can't be told apart from removed ones. Fix the parse errors and re-run:\n  ` +
+          parseErrorMessages.slice(0, 5).join("\n  "),
+      );
+    }
+    // Keys still referenced ANYWHERE in the project's code (applied t("key")
+    // calls, key arrays, custom hooks in .ts files outside include, …): not
+    // extracted, but live — --prune must keep them (R2a re-review).
+    const referencedKeys = prune ? await scanReferencedKeys(projectRoot) : new Set<string>();
+    // Drop removed strings from state only AFTER the catalogs were written, so
+    // an aborted run can't persist a pruned state without the matching catalogs.
+    const pruneStateAndSave = (): void => {
+      if (!prune) return;
+      const removed = pruneRemovedStrings(state, new Set(allExtracted.keys()), referencedKeys);
+      if (removed > 0) logger.info(`Pruned ${removed} string(s) no longer in source.`);
+      saveState(projectRoot, state);
+    };
+
     const stringsToTranslate = new Map([...delta.newStrings]);
 
     // For each target locale, also check for missing translations
@@ -158,11 +187,15 @@ export async function translateCommand(
       logger.info(
         chalk.green("All strings are already translated. Nothing to do."),
       );
+      if (options.dryRun) return; // a dry run never writes (or prunes) anything
       // Merge current state into the existing catalogs (non-destructive).
       const written = writeMergedCatalogs(projectRoot, state, config, targetLocales, {
         force: !!options.force,
-        prune: !!options.prune,
+        prune,
+        live,
+        referenced: referencedKeys,
       });
+      pruneStateAndSave();
       logger.info(
         chalk.green(
           `Wrote ${written} translation files in ${config.output.path}/`,
@@ -320,8 +353,11 @@ export async function translateCommand(
 
     const written = writeMergedCatalogs(projectRoot, state, config, targetLocales, {
       force: !!options.force,
-      prune: !!options.prune,
+      prune,
+      live,
+      referenced: referencedKeys,
     });
+    pruneStateAndSave();
 
     outputSpinner.succeed(
       `Wrote ${written} translation files in ${config.output.path}/`,

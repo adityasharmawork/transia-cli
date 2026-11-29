@@ -40,6 +40,13 @@ describe("extractStringsFromSource (recorder + classifier)", () => {
   });
 });
 
+describe("extractStringsFromSource — referenced keys and parse errors (R2a review)", () => {
+  it("reports a file that fails to parse as an error (so --prune can refuse)", () => {
+    const result = extractStringsFromSource(`function A(){ return <p>Hello there</p`, "A.tsx");
+    expect(result.errors.length).toBeGreaterThan(0);
+  });
+});
+
 describe("extractStringsFromSource — merged per-string context", () => {
   const ctxOf = (source: string, original: string) =>
     extractStringsFromSource(source, "A.tsx").strings.find((s) => s.original === original)?.context;

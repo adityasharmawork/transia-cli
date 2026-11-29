@@ -12,7 +12,7 @@ import {
 import { migrateState } from "./migrations.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
-import { hashString } from "../utils/crypto.js";
+import { hashString, generateKey } from "../utils/crypto.js";
 
 const STATE_FILE = ".transia-state.json";
 const STATE_BACKUP = ".transia-state.json.bak";
@@ -157,6 +157,28 @@ export function detectDelta(
   // Modified strings are inherently handled: a content change produces a new hash
   // (new string) and the old hash becomes removed.
   return { newStrings, unchangedHashes, removedHashes };
+}
+
+/**
+ * `--prune`: drop state entries for strings no longer in source (audit BT-4 —
+ * `removedHashes` was computed but never used, so stale strings lived forever in
+ * state and kept their catalog keys alive). Returns how many were removed.
+ */
+export function pruneRemovedStrings(
+  state: TransiaState,
+  liveHashes: Set<string>,
+  referencedKeys: Set<string> = new Set(),
+): number {
+  let removed = 0;
+  for (const [hash, entry] of Object.entries(state.strings)) {
+    // An applied string is a t("key") call now — not extracted, but still live.
+    if (referencedKeys.has(generateKey(entry.original, hash))) continue;
+    if (!liveHashes.has(hash)) {
+      delete state.strings[hash];
+      removed++;
+    }
+  }
+  return removed;
 }
 
 export function mergeTranslations(

@@ -1,0 +1,62 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { referencedKeysInText, scanReferencedKeys } from "../../src/parser/referenced-keys";
+
+// R2a re-review: --prune must keep every key still referenced ANYWHERE in the
+// project's code, however it is referenced, and even outside `include`.
+
+describe("referencedKeysInText — any quoted generated-key token counts", () => {
+  it("finds keys in arrays, ternaries, templates, optional calls, objects and JSX attributes", () => {
+    const src = `
+      const NAV = ["home_page_a1b2c3", 'about_us_d4e5f6'];
+      t(open ? "close_panel_aaaaaa" : "open_panel_bbbbbb");
+      t(\`pricing_plans_cccccc\`);
+      t?.("optional_call_dddddd");
+      const LABELS = { save: "save_changes_eeeeee" };
+      <Trans i18nKey="welcome_banner_ffffff" />;
+      t("0123456789abcdef");
+    `;
+    expect([...referencedKeysInText(src)].sort()).toEqual(
+      [
+        "0123456789abcdef",
+        "about_us_d4e5f6",
+        "close_panel_aaaaaa",
+        "home_page_a1b2c3",
+        "open_panel_bbbbbb",
+        "optional_call_dddddd",
+        "pricing_plans_cccccc",
+        "save_changes_eeeeee",
+        "welcome_banner_ffffff",
+      ].sort(),
+    );
+  });
+
+  it("ignores tokens that aren't key-shaped", () => {
+    expect([...referencedKeysInText(`t("Hello world"); x("v1"); y("not_hex_zzzzzz")`)]).toEqual([]);
+  });
+});
+
+describe("scanReferencedKeys — the whole project, not just include", () => {
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "transia-refs-"));
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it("scans .ts hooks / server actions and skips node_modules, .next and backups", async () => {
+    mkdirSync(join(root, "src", "hooks"), { recursive: true });
+    writeFileSync(join(root, "src", "hooks", "labels.ts"), `export const k = () => t("moved_to_hook_123abc");`);
+    mkdirSync(join(root, "app"), { recursive: true });
+    writeFileSync(join(root, "app", "actions.mjs"), `t("server_action_456def")`);
+    for (const ignored of ["node_modules/pkg", ".next/server", ".transia-backup/apply/x"]) {
+      mkdirSync(join(root, ignored), { recursive: true });
+      writeFileSync(join(root, ignored, "a.js"), `t("ignored_key_789abc")`);
+    }
+    const keys = await scanReferencedKeys(root);
+    expect(keys.has("moved_to_hook_123abc")).toBe(true);
+    expect(keys.has("server_action_456def")).toBe(true);
+    expect(keys.has("ignored_key_789abc")).toBe(false);
+  });
+});

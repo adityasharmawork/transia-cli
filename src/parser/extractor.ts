@@ -48,7 +48,8 @@ export function extractStringsFromSource(
 ): ExtractionResult {
   // These next-intl-only options (richText, plural) and the attribute policy must
   // match what `apply` uses, so extract and apply agree on every site.
-  const candidates = recordCandidates(source, filePath, opts);
+  const errors: string[] = [];
+  const candidates = recordCandidates(source, filePath, { ...opts, errors });
   const includeAttributes = opts.includeAttributes ?? [];
   const strings: ExtractedString[] = [];
   const seen = new Set<string>();
@@ -65,5 +66,6 @@ export function extractStringsFromSource(
     });
   }
 
-  return { strings, errors: [] };
+  opts.errors?.push(...errors);
+  return { strings, errors };
 }

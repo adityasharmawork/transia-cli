@@ -197,6 +197,57 @@ function resolveExplicitContext(
   return found;
 }
 
+const JSX_ENTITY = /^&(#\d+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/;
+/** Named entities that decode to whitespace (JS `\s`), so `.trim()` removes them. */
+const WHITESPACE_ENTITIES: Record<string, string> = {
+  nbsp: " ",
+  ensp: " ",
+  emsp: " ",
+  thinsp: " ",
+};
+
+/**
+ * Audit BP-2: Babel's JSXText `value` is entity-DECODED, but spans are RAW
+ * source offsets — `&nbsp;` is 6 bytes in source and 1 char decoded. Measure the
+ * edge whitespace that `.trim()` removes from the decoded text IN RAW BYTES,
+ * treating each entity as one token, so the span never splits an entity (which
+ * left a stray `;` / `&` rendered in every locale). The trimmed edges stay in the
+ * source, outside the call, so React still renders them.
+ */
+function rawEdgeTrim(raw: string): { leading: number; trailing: number } {
+  const tokens: Array<{ len: number; ws: boolean }> = [];
+  for (let i = 0; i < raw.length; ) {
+    const m = raw[i] === "&" ? JSX_ENTITY.exec(raw.slice(i)) : null;
+    if (m) {
+      const body = m[1];
+      let decoded: string | undefined;
+      if (body[0] === "#") {
+        const code = body[1] === "x" || body[1] === "X" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+        decoded = Number.isFinite(code) && code <= 0x10ffff ? String.fromCodePoint(code) : undefined;
+      } else {
+        decoded = WHITESPACE_ENTITIES[body];
+      }
+      tokens.push({ len: m[0].length, ws: decoded !== undefined && /^\s+$/.test(decoded) });
+      i += m[0].length;
+    } else {
+      tokens.push({ len: 1, ws: /\s/.test(raw[i]) });
+      i += 1;
+    }
+  }
+  let leading = 0;
+  let a = 0;
+  while (a < tokens.length && tokens[a].ws) leading += tokens[a++].len;
+  let trailing = 0;
+  let b = tokens.length - 1;
+  while (b >= a && tokens[b].ws) trailing += tokens[b--].len;
+  return { leading, trailing };
+}
+
+/** Raw-byte edge trims of a JSXText node (see {@link rawEdgeTrim}). */
+function jsxTextEdges(node: any, source: string): { leading: number; trailing: number } {
+  return rawEdgeTrim(source.slice(node.start, node.end));
+}
+
 /** Where a literal's VALUE ends up: rendered as a JSX child, or fed to an attribute. */
 type LiteralSink = { kind: "child" } | { kind: "attr"; name: string | undefined };
 
@@ -548,11 +599,11 @@ function jsxCompoundRun(node: any, source: string): CompoundRun | null {
   const lastChild = children[lastIdx];
   const start =
     firstChild.type === "JSXText"
-      ? firstChild.start + (firstChild.value.length - firstChild.value.trimStart().length)
+      ? firstChild.start + jsxTextEdges(firstChild, source).leading
       : firstChild.start;
   const end =
     lastChild.type === "JSXText"
-      ? lastChild.end - (lastChild.value.length - lastChild.value.trimEnd().length)
+      ? lastChild.end - jsxTextEdges(lastChild, source).trailing
       : lastChild.end;
 
   // Message: render each text node the way React does; expressions become
@@ -687,11 +738,11 @@ function jsxRichRun(node: any, source: string): RichRun | null {
   const lastChild = children[lastIdx];
   const start =
     firstChild.type === "JSXText"
-      ? firstChild.start + (firstChild.value.length - firstChild.value.trimStart().length)
+      ? firstChild.start + jsxTextEdges(firstChild, source).leading
       : firstChild.start;
   const end =
     lastChild.type === "JSXText"
-      ? lastChild.end - (lastChild.value.length - lastChild.value.trimEnd().length)
+      ? lastChild.end - jsxTextEdges(lastChild, source).trailing
       : lastChild.end;
 
   // Pass 1: name the interpolations (identical expr text shares one name).
@@ -883,6 +934,11 @@ export interface RecordOptions {
    * suffixes. Off → the branches fall back to per-string `conditional`. Default on.
    */
   plural?: boolean;
+  /**
+   * Collector: receives a message when the file fails to parse (fatally or with
+   * recovered errors). A file whose strings may be missing must block `--prune`.
+   */
+  errors?: string[];
 }
 
 export function recordCandidates(
@@ -913,10 +969,16 @@ export function recordCandidates(
       errorRecovery: true,
     });
   } catch (error) {
-    logger.warn(
-      `Failed to parse ${filePath}: ${error instanceof Error ? error.message : String(error)}`,
-    );
+    const message = `Failed to parse ${filePath}: ${error instanceof Error ? error.message : String(error)}`;
+    logger.warn(message);
+    opts.errors?.push(message);
     return candidates;
+  }
+  const recovered = (ast as any).errors as Array<{ message: string }> | undefined;
+  if (recovered && recovered.length > 0) {
+    const message = `Parse errors in ${filePath}: ${recovered[0].message}`;
+    logger.debug(message);
+    opts.errors?.push(message);
   }
 
   const contextComments = collectContextComments(ast.comments);
@@ -1025,8 +1087,7 @@ export function recordCandidates(
       // Owned by a joined run (the element/fragment visitor claimed this region);
       // it records the whole run as one message — don't also emit the fragment.
       if (isConsumed(path.node)) return;
-      const leading = raw.length - raw.trimStart().length;
-      const trailing = raw.length - raw.trimEnd().length;
+      const { leading, trailing } = jsxTextEdges(path.node, source);
       record(
         path.node.start + leading,
         path.node.end - trailing,
