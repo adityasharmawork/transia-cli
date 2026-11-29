@@ -70,7 +70,7 @@ describe("safeWriteFile + undoLatest", () => {
     expect(result).toBe("written");
     expect(readFileSync(file, "utf-8")).toContain("Bye");
 
-    const restored = undoLatest(dir);
+    const restored = undoLatest(dir).restored;
     expect(restored).toBe(1);
     expect(readFileSync(file, "utf-8")).toBe(original);
   });

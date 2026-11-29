@@ -7,11 +7,15 @@ import {
   unlinkSync,
   readdirSync,
   rmSync,
+  rmdirSync,
+  renameSync,
+  statSync,
 } from "node:fs";
 import { resolve, relative, dirname } from "node:path";
 import { execFileSync } from "node:child_process";
 import ora from "ora";
 import chalk from "chalk";
+import { parse as parseModule } from "@babel/parser";
 import { loadConfig } from "../state/manager.js";
 import { logger } from "../utils/logger.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
@@ -34,7 +38,7 @@ import {
   metadataHelperModule,
   sitemapModule,
 } from "../setup/next-prefix.js";
-import { safeWriteFile } from "../transform/safe-write.js";
+import { safeWriteFile, WRITTEN_SUFFIX } from "../transform/safe-write.js";
 
 interface SetupOptions {
   verbose?: boolean;
@@ -186,7 +190,10 @@ function setupNextIntl(
   ]) {
     if (!existsSync(mw)) continue;
     const mwSrc = readFileSync(mw, "utf-8");
-    if (mwSrc.includes("next-intl/middleware") || mwSrc.includes("createMiddleware")) {
+    // Audit BS-2: only a PURE next-intl prefix middleware is removed. A substring
+    // match also hit Supabase's createMiddlewareClient / combined auth middleware
+    // and silently disabled the app's auth protection.
+    if (isPureNextIntlMiddleware(mwSrc)) {
       backupAndRemove(mw);
       created.push(`${rel(mw)} (removed — cookie mode needs no middleware; backed up)`);
     } else {
@@ -298,6 +305,76 @@ function runNextBuild(projectRoot: string, pm: "pnpm" | "yarn" | "npm", verbose:
 }
 
 /**
+ * Move whatever is still at `to` back to `from` (files git didn't restore —
+ * e.g. git-ignored ones `git mv` carried along), merging into an existing `from`
+ * directory and never overwriting a file git already restored. Then drop `to`
+ * directories left empty.
+ */
+function moveBackLeftovers(to: string, from: string): void {
+  if (!existsSync(to)) return;
+  if (!existsSync(from)) {
+    mkdirSync(dirname(from), { recursive: true });
+    renameSync(to, from);
+    return;
+  }
+  if (statSync(to).isDirectory() && statSync(from).isDirectory()) {
+    for (const name of readdirSync(to)) moveBackLeftovers(resolve(to, name), resolve(from, name));
+    if (readdirSync(to).length === 0) rmdirSync(to);
+  }
+}
+
+/** Import sources a generated next-intl prefix middleware may use. */
+function isNextIntlMiddlewareImport(source: string): boolean {
+  return (
+    source === "next-intl/middleware" ||
+    source === "next-intl" ||
+    source === "next-intl/routing" ||
+    source === "next/server" ||
+    /(^|\/)(i18n\/)?routing$/.test(source)
+  );
+}
+
+/**
+ * True only for a middleware that does nothing but next-intl prefix routing:
+ * it imports `next-intl/middleware`, every import is next-intl / next/server /
+ * the routing module, and the only other statements are
+ * `export default createMiddleware(…)` and `export const config = …`. Anything
+ * else (auth, rewrites, custom logic) means the file is the user's — keep it.
+ */
+function isPureNextIntlMiddleware(src: string): boolean {
+  let ast;
+  try {
+    ast = parseModule(src, { sourceType: "module", plugins: ["typescript", "jsx"] });
+  } catch {
+    return false;
+  }
+  let importsNextIntlMiddleware = false;
+  for (const stmt of ast.program.body) {
+    if (stmt.type === "ImportDeclaration") {
+      const from = stmt.source.value;
+      if (!isNextIntlMiddlewareImport(from)) return false;
+      if (from === "next-intl/middleware") importsNextIntlMiddleware = true;
+      continue;
+    }
+    if (stmt.type === "ExportDefaultDeclaration") {
+      const d: any = stmt.declaration;
+      if (d.type === "CallExpression" && d.callee.type === "Identifier") continue;
+      return false;
+    }
+    if (stmt.type === "ExportNamedDeclaration") {
+      const d: any = stmt.declaration;
+      const onlyConfig =
+        d?.type === "VariableDeclaration" &&
+        d.declarations.every((v: any) => v.id.type === "Identifier" && v.id.name === "config");
+      if (onlyConfig) continue;
+      return false;
+    }
+    return false;
+  }
+  return importsNextIntlMiddleware;
+}
+
+/**
  * Guarded automated move of routes under app/[locale]/ (opt-in `--move`).
  * Requires a clean git tree, executes the move plan, transforms the moved root
  * layout, verifies with `next build`, and rolls everything back via git if the
@@ -338,6 +415,10 @@ function runGuardedMove(
   );
 
   const localeDir = resolve(appAbs, "[locale]");
+  // Audit BS-6: a partially migrated project may already have app/[locale]
+  // (computeMovePlan skips it). Rollback must never delete what it didn't create.
+  const localeDirExisted = existsSync(localeDir);
+  const writtenFiles: string[] = [];
 
   const rollback = (): void => {
     try {
@@ -345,18 +426,22 @@ function runGuardedMove(
     } catch {
       /* best effort */
     }
-    // Remove untracked scaffold artifacts and the (now re-emptied) [locale] dir.
-    // rmSync of the [locale] dir clears any untracked file left there (e.g. a
-    // freshly written template); we avoid `git clean` with a "[locale]" pathspec
-    // because the brackets are a glob character class, not a literal.
-    for (const p of scaffoldArtifacts) {
+    // `git mv` physically moved git-ignored files too; reset doesn't bring them
+    // back. Move anything still under a move target back to where it came from.
+    for (const m of [...plan.moves].reverse()) {
+      moveBackLeftovers(resolve(projectRoot, m.to), resolve(projectRoot, m.from));
+    }
+    // Remove untracked scaffold artifacts and files this run wrote. We avoid
+    // `git clean` with a "[locale]" pathspec because the brackets are a glob
+    // character class, not a literal.
+    for (const p of [...scaffoldArtifacts, ...writtenFiles]) {
       try {
         rmSync(p, { recursive: true, force: true });
       } catch {
         /* ignore */
       }
     }
-    rmSync(localeDir, { recursive: true, force: true });
+    if (!localeDirExisted) rmSync(localeDir, { recursive: true, force: true });
   };
 
   try {
@@ -383,6 +468,7 @@ function runGuardedMove(
       // No root layout existed; drop in the template so [locale] has one.
       const layoutPath = resolve(localeDir, "layout.tsx");
       writeFileSync(layoutPath, localeLayoutTemplate(layoutRoutingImport), "utf-8");
+      writtenFiles.push(layoutPath);
       created.push(`${appDirRel}/[locale]/layout.tsx`);
     }
 
@@ -545,7 +631,7 @@ export function setupNextIntlPrefix(
         created.push(`${relative(projectRoot, nextConfigPath)} (next-intl plugin added)`);
         // Track the backup so a --move rollback removes it too; otherwise the
         // untracked backup would leave the tree dirty and trap the next --move.
-        artifacts.push(backupPath);
+        artifacts.push(backupPath, backupPath + WRITTEN_SUFFIX);
       }
     } else if (!r.alreadyInstalled) {
       skipped.push(

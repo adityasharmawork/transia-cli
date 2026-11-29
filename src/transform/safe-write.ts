@@ -3,8 +3,12 @@ import {
   copyFileSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
+  writeFileSync,
+  renameSync,
 } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { createHash } from "node:crypto";
+import { dirname, join, relative, isAbsolute } from "node:path";
 import MagicString from "magic-string";
 import { createPatch } from "diff";
 import { parse } from "@babel/parser";
@@ -74,10 +78,33 @@ export function safeWriteFile(
   if (existsSync(absPath)) {
     mkdirSync(dirname(opts.backupPath), { recursive: true });
     copyFileSync(absPath, opts.backupPath);
+    // Record what apply wrote, so undo can tell whether the user has edited the
+    // file since — and refuse to overwrite those edits (audit BA-7).
+    writeFileSync(opts.backupPath + WRITTEN_SUFFIX, sha256(newSource));
   }
 
   writeFileAtomic.sync(absPath, newSource);
   return "written";
+}
+
+/** Sidecar next to each backup holding the sha256 of what apply wrote (BA-7). */
+export const WRITTEN_SUFFIX = ".transia-written";
+const UNDONE_DIR = ".undone";
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+/**
+ * Where to back up `file` inside `backupDir`, mirroring its path relative to the
+ * project — or null for a file outside the project root (an include glob like
+ * `../shared/**`), whose backup would escape the set and could land in the
+ * project tree (audit BA-7). Callers must skip such files.
+ */
+export function backupPathFor(projectRoot: string, backupDir: string, file: string): string | null {
+  const rel = relative(projectRoot, file);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+  return join(backupDir, rel);
 }
 
 function walkFiles(dir: string): string[] {
@@ -90,30 +117,55 @@ function walkFiles(dir: string): string[] {
   return out;
 }
 
+export interface UndoResult {
+  /** Files restored to their pre-apply content. */
+  restored: number;
+  /** Project-relative files left alone because they were edited after the apply. */
+  skipped: string[];
+}
+
 /**
- * Restore the most recent backup set, undoing the last `apply`.
- * Returns the number of files restored.
+ * Undo the most recent `apply`: restore its backup set, then archive the set
+ * under `.transia-backup/.undone/` so the next undo walks back to the apply
+ * before it (re-running used to re-restore the same set and clobber edits made
+ * in between). A file whose content no longer matches what that apply wrote has
+ * been edited since — it is skipped and reported, never overwritten; its
+ * original stays recoverable in the archived set. (Audit BA-7.)
  */
-export function undoLatest(projectRoot: string): number {
+export function undoLatest(projectRoot: string): UndoResult {
+  const result: UndoResult = { restored: 0, skipped: [] };
   const backupRoot = join(projectRoot, ".transia-backup");
-  if (!existsSync(backupRoot)) return 0;
+  if (!existsSync(backupRoot)) return result;
 
   const sets = readdirSync(backupRoot, { withFileTypes: true })
-    .filter((e) => e.isDirectory())
+    .filter((e) => e.isDirectory() && !e.name.startsWith("."))
     .map((e) => e.name)
     .sort(); // ISO-like timestamps sort lexically → last is newest
-  if (sets.length === 0) return 0;
+  if (sets.length === 0) return result;
 
-  const latest = join(backupRoot, sets[sets.length - 1]);
-  let count = 0;
+  const name = sets[sets.length - 1];
+  const latest = join(backupRoot, name);
   for (const file of walkFiles(latest)) {
+    if (file.endsWith(WRITTEN_SUFFIX)) continue;
     const rel = relative(latest, file);
     const dest = join(projectRoot, rel);
+    const marker = file + WRITTEN_SUFFIX;
+    if (existsSync(marker) && existsSync(dest)) {
+      const written = readFileSync(marker, "utf-8").trim();
+      if (sha256(readFileSync(dest, "utf-8")) !== written) {
+        result.skipped.push(rel);
+        continue;
+      }
+    }
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(file, dest);
-    count++;
+    result.restored++;
   }
-  return count;
+
+  const archive = join(backupRoot, UNDONE_DIR);
+  mkdirSync(archive, { recursive: true });
+  renameSync(latest, join(archive, name));
+  return result;
 }
 
 /** Unified diff for `--dry-run` output. */

@@ -9,7 +9,13 @@ import { generateKey } from "../utils/crypto.js";
 import { recordCandidates, type Candidate } from "../parser/candidates.js";
 import { isLikelyUserFacing } from "../parser/classify.js";
 import { planHooks, planImports, type HookFormat } from "../transform/hooks.js";
-import { buildEdit, safeWriteFile, undoLatest, unifiedDiff } from "../transform/safe-write.js";
+import {
+  backupPathFor,
+  buildEdit,
+  safeWriteFile,
+  undoLatest,
+  unifiedDiff,
+} from "../transform/safe-write.js";
 import { logger } from "../utils/logger.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 
@@ -165,12 +171,18 @@ export async function applyCommand(
   if (options.verbose) logger.setLevel("debug");
 
   if (options.undo) {
-    const n = undoLatest(projectRoot);
-    logger.info(
-      n > 0
-        ? `Restored ${n} file(s) from the most recent backup.`
-        : "No backup found to undo.",
-    );
+    const { restored, skipped } = undoLatest(projectRoot);
+    if (restored === 0 && skipped.length === 0) {
+      logger.info("No backup found to undo.");
+      return;
+    }
+    if (restored > 0) logger.info(`Restored ${restored} file(s) from the most recent backup.`);
+    if (skipped.length > 0) {
+      logger.warn(
+        `Left ${skipped.length} file(s) alone because they were edited after that apply ` +
+          `(their originals are kept in .transia-backup/.undone/): ${skipped.join(", ")}`,
+      );
+    }
     return;
   }
 
@@ -266,7 +278,14 @@ export async function applyCommand(
       continue;
     }
 
-    const backupPath = resolve(backupDir, relPath);
+    const backupPath = backupPathFor(projectRoot, backupDir, file);
+    if (backupPath === null) {
+      // Outside the project root (e.g. an include glob like ../shared/**): its
+      // backup would escape the backup set, so we refuse to rewrite it.
+      skippedFiles.push(relPath);
+      logger.warn(`Skipped ${relPath}: it is outside the project root, so it can't be backed up safely.`);
+      continue;
+    }
     const outcome = safeWriteFile(file, result.output, { backupPath });
     if (outcome === "written") {
       modified.push({ file: relPath, count: result.wrapped });
@@ -286,7 +305,9 @@ export async function applyCommand(
       tcSpinner.succeed("Type check passed");
     } else {
       tcSpinner.fail("Type check failed");
-      const restored = undoLatest(projectRoot);
+      // Nothing can have been edited between this run's writes and the gate, so
+      // every file is restored, and the failed set is archived (BA-7).
+      const { restored } = undoLatest(projectRoot);
       throw new TransiaError(
         ExitCode.PARSE_ERROR,
         `Type check failed after apply; restored ${restored} file(s) from backup. ` +
