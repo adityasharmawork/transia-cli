@@ -1,4 +1,4 @@
-import { existsSync, unlinkSync, readdirSync, rmdirSync } from "node:fs";
+import { existsSync, unlinkSync, readdirSync, rmdirSync, lstatSync } from "node:fs";
 import { join, resolve } from "node:path";
 import chalk from "chalk";
 import { loadConfig } from "../state/manager.js";
@@ -23,7 +23,7 @@ function deleteLocaleFiles(
 ): number {
   let deleted = 0;
   const removeIfEmpty = (dir: string): void => {
-    if (existsSync(dir) && readdirSync(dir).length === 0) rmdirSync(dir);
+    if (existsSync(dir) && lstatSync(dir).isDirectory() && readdirSync(dir).length === 0) rmdirSync(dir);
   };
   for (const locale of locales) {
     const file =
@@ -66,21 +66,9 @@ export async function resetCommand(
     return;
   }
 
-  // Delete state files
-  const statePath = resolve(projectRoot, ".transia-state.json");
-  const backupPath = resolve(projectRoot, ".transia-state.json.bak");
-
-  if (existsSync(statePath)) {
-    unlinkSync(statePath);
-    logger.info("Deleted .transia-state.json");
-  }
-
-  if (existsSync(backupPath)) {
-    unlinkSync(backupPath);
-    logger.info("Deleted .transia-state.json.bak");
-  }
-
-  // Optionally delete output files
+  // Validate the output directory BEFORE deleting anything, so a bad path
+  // fails cleanly instead of after the state is already gone.
+  let outputPlan: { dir: string; path: string; config: ReturnType<typeof loadConfig> } | null = null;
   if (options.output) {
     let config: ReturnType<typeof loadConfig> | null = null;
     try {
@@ -98,14 +86,56 @@ export async function resetCommand(
           `Refusing to delete output path "${outputPath}": it must be a directory inside the project, not the project root (".") or a path outside it.`,
         );
       }
-      // Audit BS-9: delete ONLY the locale files Transia writes — never the whole
-      // directory, which may be a misconfigured "src" or hold hand-written files.
-      const outputDir = resolve(projectRoot, outputPath);
-      const deleted = deleteLocaleFiles(outputDir, config.output.format, [
-        config.sourceLocale,
-        ...config.targetLocales,
-      ]);
-      if (deleted > 0) logger.info(`Deleted ${deleted} translation file(s) in ${outputPath}/`);
+      const dir = resolve(projectRoot, outputPath);
+      if (existsSync(dir)) {
+        const st = lstatSync(dir);
+        // A symlink can point outside the project; a file isn't an output dir.
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new TransiaError(
+            ExitCode.CONFIG_ERROR,
+            `Refusing to delete translation files in "${outputPath}": it is ${st.isSymbolicLink() ? "a symlink" : "not a directory"}. Point output.path at a real directory inside the project.`,
+          );
+        }
+      }
+      outputPlan = { dir, path: outputPath, config };
+    }
+  }
+
+  // Delete state files
+  const statePath = resolve(projectRoot, ".transia-state.json");
+  const backupPath = resolve(projectRoot, ".transia-state.json.bak");
+
+  if (existsSync(statePath)) {
+    unlinkSync(statePath);
+    logger.info("Deleted .transia-state.json");
+  }
+
+  if (existsSync(backupPath)) {
+    unlinkSync(backupPath);
+    logger.info("Deleted .transia-state.json.bak");
+  }
+
+  // Optionally delete output files.
+  // Audit BS-9: delete ONLY the locale files Transia writes — never the whole
+  // directory, which may be a misconfigured "src" or hold hand-written files.
+  if (outputPlan) {
+    const { dir, path, config } = outputPlan;
+    const deleted = deleteLocaleFiles(dir, config.output.format, [
+      config.sourceLocale,
+      ...config.targetLocales,
+    ]);
+    if (deleted > 0) logger.info(`Deleted ${deleted} translation file(s) in ${path}/`);
+    // Locales dropped from the config aren't deleted (we can't be sure they're
+    // ours) — but say so instead of leaving them silently.
+    if (existsSync(dir)) {
+      const leftovers = readdirSync(dir).filter((n) =>
+        config.output.format === "next-intl" ? /^[A-Za-z]{2,3}(-[A-Za-z0-9]+)*\.json$/.test(n) : false,
+      );
+      if (leftovers.length > 0) {
+        logger.warn(
+          `Kept ${leftovers.join(", ")} in ${path}/ — not a configured locale. Delete by hand if it's a removed locale.`,
+        );
+      }
     }
   }
 

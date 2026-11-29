@@ -10,6 +10,7 @@ import { recordCandidates, type Candidate } from "../parser/candidates.js";
 import { isLikelyUserFacing } from "../parser/classify.js";
 import { planHooks, planImports, type HookFormat } from "../transform/hooks.js";
 import {
+  applyBackupRoot,
   backupPathFor,
   buildEdit,
   safeWriteFile,
@@ -238,7 +239,7 @@ export async function applyCommand(
   }
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const backupDir = resolve(projectRoot, ".transia-backup", timestamp);
+  const backupDir = resolve(applyBackupRoot(projectRoot), timestamp);
 
   const applySpinner = ora("Applying translations to source files...").start();
   const modified: Array<{ file: string; count: number }> = [];
@@ -305,13 +306,16 @@ export async function applyCommand(
       tcSpinner.succeed("Type check passed");
     } else {
       tcSpinner.fail("Type check failed");
-      // Nothing can have been edited between this run's writes and the gate, so
-      // every file is restored, and the failed set is archived (BA-7).
-      const { restored } = undoLatest(projectRoot);
+      // Undo THIS run's own set explicitly (never "the newest" — that could be a
+      // different set) and archive it (BA-7 / R2b review).
+      const { restored, skipped } = undoLatest(projectRoot, backupDir);
       throw new TransiaError(
         ExitCode.PARSE_ERROR,
-        `Type check failed after apply; restored ${restored} file(s) from backup. ` +
-          `Re-run with --no-typecheck to skip this gate.`,
+        `Type check failed after apply; restored ${restored} file(s) from backup` +
+          (skipped.length > 0
+            ? ` (left ${skipped.length} changed file(s) as-is: ${skipped.join(", ")})`
+            : "") +
+          `. Re-run with --no-typecheck to skip this gate.`,
       );
     }
   }

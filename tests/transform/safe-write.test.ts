@@ -65,7 +65,7 @@ describe("safeWriteFile + undoLatest", () => {
     const original = `export const A = () => <p>Hi</p>;`;
     writeFileSync(file, original);
     const result = safeWriteFile(file, `export const A = () => <p>Bye</p>;`, {
-      backupPath: join(dir, ".transia-backup", "2026-11-02T00-00-00", "a.tsx"),
+      backupPath: join(dir, ".transia-backup", "apply", "2026-11-02T00-00-00", "a.tsx"),
     });
     expect(result).toBe("written");
     expect(readFileSync(file, "utf-8")).toContain("Bye");
