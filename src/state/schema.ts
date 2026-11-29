@@ -46,9 +46,12 @@ export const TransiaConfigSchema = z.object({
   publicKey: z.string().optional(),
   apply: z
     .object({
-      // Extra attribute names to exclude from translation, on top of the
-      // built-in deny-list. Empowers a cautious team under the max-coverage policy.
+      // Attribute names never to translate (wins over includeAttributes).
       excludeAttributes: z.array(z.string()).default([]),
+      // Extra copy attributes to translate, on top of the built-in allow-list
+      // (alt, title, placeholder, label, aria-label, description, …) — e.g. a
+      // design-system prop like "blurb". Everything not allowed is left as-is.
+      includeAttributes: z.array(z.string()).default([]),
     })
     .optional(),
   translation: z

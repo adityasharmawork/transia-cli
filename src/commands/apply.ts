@@ -24,6 +24,8 @@ export interface TransformOptions {
   knownHashes: Set<string>;
   format: HookFormat;
   excludeAttributes?: string[];
+  /** Extra copy attributes to translate (config: apply.includeAttributes). */
+  includeAttributes?: string[];
 }
 
 export interface TransformResult {
@@ -95,6 +97,7 @@ export function transformSource(
   opts: TransformOptions,
 ): TransformResult {
   const exclude = opts.excludeAttributes ?? [];
+  const include = opts.includeAttributes ?? [];
   // Rich text (t.rich) and ICU plurals are next-intl-only; i18next falls back.
   const nextIntl = opts.format === "next-intl";
   const candidates = recordCandidates(source, filePath, {
@@ -103,7 +106,7 @@ export function transformSource(
   });
 
   let keep = candidates.filter(
-    (c) => isLikelyUserFacing(c, exclude) && opts.knownHashes.has(c.hash),
+    (c) => isLikelyUserFacing(c, exclude, include) && opts.knownHashes.has(c.hash),
   );
   if (keep.length === 0) {
     return { output: source, wrapped: 0, skippedComponents: [] };
@@ -202,6 +205,7 @@ export async function applyCommand(
     );
   }
   const excludeAttributes = config.apply?.excludeAttributes ?? [];
+  const includeAttributes = config.apply?.includeAttributes ?? [];
   const format = config.output.format as HookFormat;
 
   const spinner = ora("Discovering source files...").start();
@@ -237,7 +241,12 @@ export async function applyCommand(
 
     let result: TransformResult;
     try {
-      result = transformSource(source, relPath, { knownHashes, format, excludeAttributes });
+      result = transformSource(source, relPath, {
+        knownHashes,
+        format,
+        excludeAttributes,
+        includeAttributes,
+      });
     } catch (error) {
       skippedFiles.push(relPath);
       logger.debug(

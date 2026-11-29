@@ -35,20 +35,26 @@ function mergeContext(auto?: string, explicit?: string | null): string | null {
  * and maps to the extracted-string shape. Parse failures are logged by the
  * recorder; this function reports no separate error list.
  */
+export interface ExtractOptions extends RecordOptions {
+  /** Extra copy attributes to translate (config: apply.includeAttributes). */
+  includeAttributes?: string[];
+}
+
 export function extractStringsFromSource(
   source: string,
   filePath: string,
   excludeAttributes: string[] = [],
-  opts: RecordOptions = {},
+  opts: ExtractOptions = {},
 ): ExtractionResult {
-  // These next-intl-only options (richText, plural) must match what `apply` uses,
-  // so extract and apply agree on whether a run is one message or separate strings.
+  // These next-intl-only options (richText, plural) and the attribute policy must
+  // match what `apply` uses, so extract and apply agree on every site.
   const candidates = recordCandidates(source, filePath, opts);
+  const includeAttributes = opts.includeAttributes ?? [];
   const strings: ExtractedString[] = [];
   const seen = new Set<string>();
 
   for (const c of candidates) {
-    if (!isLikelyUserFacing(c, excludeAttributes)) continue;
+    if (!isLikelyUserFacing(c, excludeAttributes, includeAttributes)) continue;
     if (seen.has(c.hash)) continue;
     seen.add(c.hash);
     strings.push({

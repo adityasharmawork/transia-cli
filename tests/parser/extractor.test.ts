@@ -22,12 +22,12 @@ describe("extractStringsFromSource (recorder + classifier)", () => {
     expect(originals()).not.toContain("active");
   });
 
-  it("gains custom attribute coverage under the deny-list (tooltip, alt)", () => {
+  it("extracts allow-listed copy attributes (tooltip, alt)", () => {
     expect(originals()).toContain("Helpful hint");
     expect(originals()).toContain("Logo image");
   });
 
-  it("still excludes deny-listed/data-* attribute values", () => {
+  it("still excludes non-copy/data-* attribute values", () => {
     expect(originals()).not.toContain("skip-me");
   });
 

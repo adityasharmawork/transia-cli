@@ -35,7 +35,7 @@ describe("isLikelyUserFacing", () => {
     expect(isLikelyUserFacing(mk({ insideCall: "t" }), [])).toBe(false);
   });
 
-  it("rejects a deny-listed attribute value", () => {
+  it("rejects a structural (non-copy) attribute value", () => {
     expect(isLikelyUserFacing(mk({ role: "jsx-attr", attribute: "className" }), [])).toBe(false);
     expect(isLikelyUserFacing(mk({ role: "jsx-attr", attribute: "href" }), [])).toBe(false);
   });
@@ -46,8 +46,23 @@ describe("isLikelyUserFacing", () => {
     expect(isLikelyUserFacing(mk({ role: "jsx-attr", attribute: "placeholder" }), [])).toBe(true);
   });
 
-  it("accepts a custom (non-deny-listed) attribute under the max-coverage deny-list", () => {
+  it("accepts a design-system copy prop on the allow-list (tooltip)", () => {
     expect(isLikelyUserFacing(mk({ role: "jsx-attr", attribute: "tooltip" }), [])).toBe(true);
+  });
+
+  it("rejects an attribute that is not on the copy allow-list (component enum props)", () => {
+    expect(isLikelyUserFacing(mk({ role: "jsx-attr", attribute: "variant" }), [])).toBe(false);
+    expect(isLikelyUserFacing(mk({ role: "jsx-attr", attribute: "size" }), [])).toBe(false);
+  });
+
+  it("applies the attribute policy to ternary and template roles too (E2-4)", () => {
+    expect(isLikelyUserFacing(mk({ role: "conditional", attribute: "type" }), [])).toBe(false);
+    expect(isLikelyUserFacing(mk({ role: "template", attribute: "href" }), [])).toBe(false);
+    expect(isLikelyUserFacing(mk({ role: "conditional", attribute: "title" }), [])).toBe(true);
+  });
+
+  it("honors a user-supplied includeAttributes entry", () => {
+    expect(isLikelyUserFacing(mk({ role: "jsx-attr", attribute: "blurb" }), [], ["blurb"])).toBe(true);
   });
 
   it("honors a user-supplied excludeAttributes entry", () => {

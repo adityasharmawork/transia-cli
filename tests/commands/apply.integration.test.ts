@@ -218,3 +218,74 @@ describe("apply transformSource — rich text with markup (F4)", () => {
     expect(parseOk(out)).toBe(true);
   });
 });
+
+describe("apply transformSource — E2-4 render positions (E2E 2026-11-29 regressions)", () => {
+  // The exact shapes that made the E2E app return HTTP 500 in es/de/ja and render a
+  // password field as plain text. Non-copy sites must come through byte-identical.
+  const pricing = `export function PricingTable({ yearly, price, renewal }: any) {
+  return (
+    <section>
+      <td>{new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(price)}</td>
+      <p>Your plan renews on {renewal.toLocaleDateString("en-US", { dateStyle: "long" })}.</p>
+      <p className={yearly ? "badge badge-green" : "badge"}>{yearly ? "Best value" : "Most flexible"}</p>
+      <input type={yearly ? "password" : "text"} placeholder="Your password" />
+      <a href={\`/docs/\${price}\`} data-testid={\`nav-\${price}\`}>Read the docs</a>
+    </section>
+  );
+}`;
+
+  it("leaves Intl options, className/type/href/data-testid ternaries+templates untouched", () => {
+    const out = run(pricing);
+    for (const kept of [
+      `new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })`,
+      `toLocaleDateString("en-US", { dateStyle: "long" })`,
+      `className={yearly ? "badge badge-green" : "badge"}`,
+      `type={yearly ? "password" : "text"}`,
+      "href={`/docs/${price}`}",
+      "data-testid={`nav-${price}`}",
+    ]) {
+      expect(out).toContain(kept);
+    }
+    // …while the real copy is still translated.
+    expect(out).not.toContain(`"Best value"`);
+    expect(out).not.toContain(`"Your password"`);
+    expect(out).not.toContain(">Read the docs<");
+    expect(parseOk(out)).toBe(true);
+  });
+
+  it("does not re-wrap an existing namespaced translator call (tNav)", () => {
+    const src = `import { useTranslations } from "next-intl";
+export function Nav() {
+  const tNav = useTranslations("nav");
+  return <a href="/">{tNav("home")}</a>;
+}`;
+    expect(run(src)).toBe(src);
+  });
+
+  it("is idempotent on its own output", () => {
+    const once = run(pricing);
+    expect(run(once)).toBe(once);
+  });
+
+  it("a ternary inside a template's ${} no longer makes the whole file skip (overlap)", () => {
+    const src = "function A({ n }: any){ return <div><p>Hello there</p><p>{`${n} ${n === 1 ? \"item\" : \"items\"} selected`}</p></div>; }";
+    const out = run(src);
+    expect(out).not.toContain(">Hello there<"); // the rest of the file is still applied
+    expect(parseOk(out)).toBe(true);
+  });
+
+  it("honors includeAttributes on the apply path (extract/apply symmetry)", () => {
+    const src = `function A(){ return <Card blurb="A short summary" />; }`;
+    const known = new Set(
+      recordCandidates(src, "T.tsx").filter((c) => isLikelyUserFacing(c, [], ["blurb"])).map((c) => c.hash),
+    );
+    const withInclude = transformSource(src, "T.tsx", {
+      knownHashes: known,
+      format: "next-intl",
+      includeAttributes: ["blurb"],
+    }).output;
+    expect(withInclude).toMatch(/blurb=\{t\("[^"]+"\)\}/);
+    const without = transformSource(src, "T.tsx", { knownHashes: known, format: "next-intl" }).output;
+    expect(without).toBe(src);
+  });
+});
