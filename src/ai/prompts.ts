@@ -64,7 +64,7 @@ export function buildTranslationPrompt(ctx: PromptContext): {
 Rules:
 - Preserve all placeholders exactly as-is: {name}, {count}, etc.
 - Preserve HTML tags exactly as-is
-- For ICU plural messages like {count, plural, one {# item} other {# items}}, keep the {count, plural, ...} wrapper and the # placeholder, but output EXACTLY the plural categories ${ctx.targetLocale}'s CLDR rules require (e.g. Arabic: zero, one, two, few, many, other; Russian/Polish: one, few, many, other; Japanese/Chinese: other only), writing a natural translation inside each category
+- For ICU plural messages like {count, plural, =1 {1 item} other {# items}}, keep the {count, plural, ...} wrapper, the # placeholder, and any exact-count case such as =1 {...} (translate its text, leave the selector as-is); then output the plural categories ${ctx.targetLocale}'s CLDR rules require (e.g. Arabic: zero, one, two, few, many, other; Russian/Polish: one, few, many, other; Japanese/Chinese: other only), writing a natural translation inside each category
 ${toneRule}
 - Do NOT translate brand names, technical terms, or proper nouns
 - Keep translations natural and culturally appropriate for the target locale

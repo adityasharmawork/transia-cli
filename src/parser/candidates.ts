@@ -691,8 +691,10 @@ interface PluralRun {
 function pluralCountOperand(test: any): { expr: any; negated: boolean } | null {
   if (test?.type !== "BinaryExpression") return null;
   const op = test.operator;
-  if (op !== "===" && op !== "!==" && op !== "==" && op !== "!=") return null;
-  const negated = op === "!==" || op === "!=";
+  // Strict equality ONLY: `count == 1` with a non-number count would feed a bad
+  // value into the ICU plural; narrow to `===`/`!==`.
+  if (op !== "===" && op !== "!==") return null;
+  const negated = op === "!==";
   const isOne = (n: any) => n?.type === "NumericLiteral" && n.value === 1;
   const isCount = (n: any) =>
     n?.type === "Identifier" ||
@@ -703,27 +705,39 @@ function pluralCountOperand(test: any): { expr: any; negated: boolean } | null {
 }
 
 /**
+ * Escape LITERAL text for an ICU plural sub-message: double apostrophes, then quote
+ * each syntax char (`{ } # <`) so it renders literally. Without this a literal `#`
+ * (e.g. "#channel") would be read as the formatted count, and `{` / `}` as an
+ * argument. The intentional `#` for the count is inserted separately, unescaped.
+ */
+function escapeIcuPluralText(s: string): string {
+  return s.replace(/'/g, "''").replace(/[{}#<]/g, (c) => `'${c}'`);
+}
+
+/**
  * Render one ternary branch to ICU plural sub-message text: a StringLiteral is its
- * value verbatim; a TemplateLiteral is its cooked text with every `${count}`
- * replaced by `#`. Returns null (→ the whole plural bails) when the branch is
- * neither, or interpolates anything OTHER than the count (PR1). `hasCountInterp`
- * flags whether a `#` was emitted — the plural discriminator.
+ * (ICU-escaped) value; a TemplateLiteral is its (escaped) cooked text with every
+ * `${count}` replaced by a raw `#`. Returns null (→ the whole plural bails) when
+ * the branch is neither, or interpolates anything OTHER than the count (PR1).
+ * `hasCountInterp` flags whether a `#` was emitted — the plural discriminator.
  */
 function pluralBranchText(
   branch: any,
   source: string,
   countText: string,
 ): { text: string; hasCountInterp: boolean } | null {
-  if (branch?.type === "StringLiteral") return { text: branch.value, hasCountInterp: false };
+  if (branch?.type === "StringLiteral") {
+    return { text: escapeIcuPluralText(branch.value), hasCountInterp: false };
+  }
   if (branch?.type === "TemplateLiteral") {
     const { quasis, expressions } = branch;
     let text = "";
     let hasCountInterp = false;
     for (let i = 0; i < quasis.length; i++) {
-      text += quasis[i].value.cooked ?? quasis[i].value.raw;
+      text += escapeIcuPluralText(quasis[i].value.cooked ?? quasis[i].value.raw);
       if (i < expressions.length) {
         if (source.slice(expressions[i].start, expressions[i].end) !== countText) return null;
-        text += "#";
+        text += "#"; // the count — intentional, must stay unescaped
         hasCountInterp = true;
       }
     }
@@ -756,8 +770,12 @@ function pluralTernary(node: any, source: string): PluralRun | null {
   if (!one.hasCountInterp && !other.hasCountInterp) return null; // not a plural → fall back
 
   const countName = operand.expr.type === "Identifier" ? operand.expr.name : "count";
+  // `=1` (exact-1), NOT the CLDR `one` keyword: `=== 1` means exactly 1 in every
+  // locale, whereas `one` also matches 21/31/… in Russian etc., which would show
+  // the singular branch for those counts after translation. `=1` is faithful and
+  // takes precedence over keyword categories the translator layers on `other`.
   return {
-    message: `{${countName}, plural, one {${one.text}} other {${other.text}}}`,
+    message: `{${countName}, plural, =1 {${one.text}} other {${other.text}}}`,
     countName,
     countStart: operand.expr.start,
     countEnd: operand.expr.end,

@@ -383,7 +383,9 @@ describe("recordCandidates — rich text with markup (F4)", () => {
 });
 
 describe("recordCandidates — ICU pluralization (F7)", () => {
-  const PLURAL_MSG = "{count, plural, one {1 item} other {# items}}";
+  // Exact-1 uses the `=1` selector (NOT the `one` keyword): `=== 1` means exactly 1
+  // in every locale, whereas CLDR `one` also matches 21/31/… in Russian etc.
+  const PLURAL_MSG = "{count, plural, =1 {1 item} other {# items}}";
 
   it("converts a `count === 1 ? singular : plural` ternary into one ICU plural message", () => {
     const src = `function A(){ const count=3; return <p>{count === 1 ? "1 item" : \`\${count} items\`}</p>; }`;
@@ -442,5 +444,30 @@ describe("recordCandidates — ICU pluralization (F7)", () => {
     expect(cands.find((x) => x.role === "plural")).toBeUndefined();
     // branches fall back to per-node extraction
     expect(find(cands, "1 item")).toBeDefined();
+  });
+
+  it("uses `=1` so a value-1 special case stays exact-1 in every locale (not CLDR one)", () => {
+    // `one` would also match 21/31/… in Russian; `=1` means exactly 1 everywhere.
+    const src = `function A(){ const page=2; return <p>{page === 1 ? "First page" : \`Page \${page}\`}</p>; }`;
+    const c = find(recordCandidates(src, "A.tsx"), "{page, plural, =1 {First page} other {Page #}}");
+    expect(c).toBeDefined();
+    expect(c!.role).toBe("plural");
+    expect(c!.interpolations?.[0].name).toBe("page");
+  });
+
+  it("ICU-escapes a literal # in branch text so it is not read as the count", () => {
+    const src = `function A(){ const count=3; return <p>{count === 1 ? "1 #tag" : \`\${count} #tags\`}</p>; }`;
+    const c = find(
+      recordCandidates(src, "A.tsx"),
+      "{count, plural, =1 {1 '#'tag} other {# '#'tags}}",
+    );
+    expect(c).toBeDefined();
+    expect(c!.role).toBe("plural");
+  });
+
+  it("BAILS on loose equality (spec: strict === / !== only)", () => {
+    const src = `function A(){ const count=3; return <p>{count == 1 ? "1 item" : \`\${count} items\`}</p>; }`;
+    const cands = recordCandidates(src, "A.tsx");
+    expect(cands.find((x) => x.role === "plural")).toBeUndefined();
   });
 });

@@ -89,4 +89,22 @@ describe("validateTranslation — ICU plural categories per target locale", () =
     const r = validateTranslation("k", "Hi {name}", "Hola {name}", "ar");
     expect(r.valid).toBe(true);
   });
+
+  it("recognizes a `=1`/other source (the F7 form) as a plural and still checks categories", () => {
+    const src = "{count, plural, =1 {1 item} other {# items}}";
+    const bad = validateTranslation(
+      "k",
+      src,
+      "{count, plural, =1 {# عنصر} other {# عناصر}}",
+      "ar",
+    );
+    expect(bad.valid).toBe(false); // missing zero/one/two/few/many for Arabic
+    const good = validateTranslation(
+      "k",
+      src,
+      "{count, plural, =1 {# عنصر} zero {لا} one {# عنصر} two {عنصران} few {# عناصر} many {# عنصرًا} other {# عنصر}}",
+      "ar",
+    );
+    expect(good.valid).toBe(true);
+  });
 });
