@@ -490,3 +490,28 @@ describe("recordCandidates — ICU pluralization (F7)", () => {
     expect(cands.find((x) => x.role === "plural")).toBeUndefined();
   });
 });
+
+describe("R9 / A3-6 — redaction text never becomes shipped copy", () => {
+  it("a string that contained a secret-looking token is not recorded", () => {
+    const src = `export function F() { return <input placeholder="sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" aria-label="Paste your Bearer abcdefghijklmnopqrstuvwxyz123456 token" />; }`;
+    const out = recordCandidates(src, "F.tsx").map((c) => c.sanitized);
+    expect(out.some((m) => /REDACTED/.test(m))).toBe(false);
+  });
+});
+
+describe("R9 review — secret pattern boundaries", () => {
+  it("'sk-' inside a word isn't a secret (copy kept)", () => {
+    const src = `export function F() { return <p>Multitask-internationalization made simple</p>; }`;
+    expect(recordCandidates(src, "F.tsx").map((c) => c.sanitized)).toEqual(["Multitask-internationalization made simple"]);
+  });
+});
+
+describe("R9 security review — no redaction bypass via a word-char prefix", () => {
+  it("a key glued to '_' or a digit is still caught (only a LETTER before 'sk-' exempts it)", async () => {
+    const { sanitizeForPrompt } = await import("../../src/parser/sanitizer");
+    for (const s of ["token_sk-abcdefghijklmnopqrstuvwx1234", "id1sk-abcdefghijklmnopqrstuvwx1234", "x_sk-ant-abcdefghijklmnopqrstuvwx"]) {
+      expect(sanitizeForPrompt(s).hadSecrets, s).toBe(true);
+    }
+    expect(sanitizeForPrompt("Multitask-internationalization made simple").hadSecrets).toBe(false);
+  });
+});

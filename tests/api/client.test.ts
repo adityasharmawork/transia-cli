@@ -131,3 +131,33 @@ describe("R6 — verify + 401 handling", () => {
     spy.mockRestore();
   });
 });
+
+describe("R9 / C3-7 — a rejected PROJECT key isn't a logout", () => {
+  let home: string;
+  let prevHome: string | undefined;
+  beforeEach(async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    prevHome = process.env.HOME;
+    home = mkdtempSync(join(tmpdir(), "transia-client-r9-"));
+    process.env.HOME = home;
+  });
+  afterEach(async () => {
+    const { rmSync } = await import("node:fs");
+    vi.unstubAllGlobals();
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("401 'Invalid API key' → a project-key error; the session's verification is kept", async () => {
+    const { recordVerification, readVerifyCache } = await import("../../src/state/verify-cache");
+    recordVerification("secret-token", "u@example.com");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "Invalid API key" }), { status: 401 })));
+    const err = await apiRequest("/api/translate", { method: "POST" }).catch((e) => e);
+    expect(err.code).toBe(3); // CONFIG_ERROR
+    expect(err.message).toMatch(/TRANSIA_PROJECT_API_KEY/);
+    expect(readVerifyCache()).not.toBeNull();
+  });
+});

@@ -59,6 +59,45 @@ export function getDetectedProvider(): string | null {
  * @param provider - Provider name (openai, anthropic, gemini, grok)
  * @param customEnvVar - Optional custom env var name from transia.config.json
  */
+/**
+ * Which provider a key belongs to, from its published prefix, or null. Used when
+ * `provider` is "auto" but the key comes from a custom `apiKeyEnv` — without it
+ * the key used to fall back to OpenAI, sending e.g. a Gemini key to
+ * api.openai.com (audit C3-2). `sk-ant-` must be tested before `sk-`.
+ */
+export function providerForKey(key: string): string | null {
+  if (key.startsWith("sk-ant-")) return "anthropic";
+  if (key.startsWith("AIza")) return "gemini";
+  if (key.startsWith("xai-")) return "grok";
+  // Only OpenAI's own formats. Many OpenAI-COMPATIBLE services also issue `sk-`
+  // keys (OpenRouter `sk-or-`, DeepSeek, Moonshot, DashScope…) — those must
+  // never be sent to api.openai.com.
+  if (/^sk-(?:proj|svcacct|admin)-/.test(key) || (key.startsWith("sk-") && key.includes("T3BlbkFJ"))) return "openai";
+  return null;
+}
+
+/**
+ * Refuse a key that clearly isn't `provider`'s: one whose prefix names another
+ * provider, or an OpenRouter key (OpenAI-compatible, but Transia would send it
+ * to api.openai.com). An unrecognised key for an explicit provider is allowed
+ * (formats change; the provider itself will reject a bad one).
+ */
+function assertKeyMatches(key: string, provider: string, envVar: string): void {
+  const owner = providerForKey(key);
+  if (owner && owner !== provider) {
+    throw new TransiaError(
+      ExitCode.CONFIG_ERROR,
+      `The key in ${envVar} looks like a ${owner} key, not ${provider}. Use ${DEFAULT_ENV_VARS[owner] ?? `"provider": "${owner}"`} for it.`,
+    );
+  }
+  if (key.startsWith("sk-or-")) {
+    throw new TransiaError(
+      ExitCode.CONFIG_ERROR,
+      `The key in ${envVar} is an OpenRouter key, which isn't an OpenAI key — Transia would send it to api.openai.com. Use an OpenAI, Anthropic, Gemini or Grok key.`,
+    );
+  }
+}
+
 export function loadApiKey(
   projectRoot: string,
   provider: string,
@@ -78,6 +117,7 @@ export function loadApiKey(
       const key = process.env[envVar];
       if (key) {
         delete process.env[envVar];
+        assertKeyMatches(key, candidate, envVar);
         _activeKey = new SecureKey(key);
         _detectedProvider = candidate;
         logger.info(`Auto-detected provider: ${candidate} (from ${envVar})`);
@@ -117,6 +157,20 @@ export function loadApiKey(
           ? `  (Using custom variable name from transia.config.json)`
           : `  You can also set a custom variable name with "apiKeyEnv" in transia.config.json`),
     );
+  }
+
+  if (provider === "auto") {
+    const detected = providerForKey(key);
+    if (!detected) {
+      throw new TransiaError(
+        ExitCode.CONFIG_ERROR,
+        `Can't tell which AI provider the key in ${envVar} belongs to. Set "provider": { "name": "openai" | "anthropic" | "gemini" | "grok" } in transia.config.json.`,
+      );
+    }
+    _detectedProvider = detected;
+    logger.info(`Auto-detected provider: ${detected} (from ${envVar})`);
+  } else {
+    assertKeyMatches(key, provider, envVar);
   }
 
   _activeKey = new SecureKey(key);

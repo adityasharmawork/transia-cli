@@ -113,3 +113,11 @@ describe("R8a review — engine", () => {
     expect(p.calls.length).toBeLessThanOrEqual(15);
   });
 });
+
+describe("R9 review — engine", () => {
+  it("a config error (rejected project key) stops the run instead of failing every batch", async () => {
+    const p = fakeProvider(() => new TransiaError(ExitCode.CONFIG_ERROR, "Transia rejected this project's API key"));
+    await expect(translateLocale(p, entries(120), base, { validate: ok })).rejects.toMatchObject({ code: ExitCode.CONFIG_ERROR });
+    expect(p.calls.length).toBeLessThanOrEqual(3); // at most the concurrent first wave
+  });
+});
