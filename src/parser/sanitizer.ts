@@ -7,9 +7,9 @@ interface SanitizeResult {
 }
 
 const SECRET_FILTERS: Array<{ pattern: RegExp; label: string }> = [
-  { pattern: /sk-[a-zA-Z0-9]{20,}/g, label: "OPENAI_KEY" },
-  { pattern: /sk-proj-[a-zA-Z0-9]{20,}/g, label: "OPENAI_PROJECT_KEY" },
-  { pattern: /sk-ant-[a-zA-Z0-9-]{20,}/g, label: "ANTHROPIC_KEY" },
+  { pattern: /\bsk-[a-zA-Z0-9]{20,}/g, label: "OPENAI_KEY" },
+  { pattern: /\bsk-proj-[a-zA-Z0-9]{20,}/g, label: "OPENAI_PROJECT_KEY" },
+  { pattern: /\bsk-ant-[a-zA-Z0-9-]{20,}/g, label: "ANTHROPIC_KEY" },
   { pattern: /xai-[a-zA-Z0-9]{20,}/g, label: "XAI_KEY" },
   { pattern: /AIza[a-zA-Z0-9_-]{30,}/g, label: "GOOGLE_KEY" },
   { pattern: /AKIA[A-Z0-9]{16}/g, label: "AWS_KEY" },
@@ -66,7 +66,7 @@ export function sanitizeForPrompt(
 
   if (redactedCount > 0 && source) {
     logger.warn(
-      `Detected ${redactedCount} potential secret(s) in ${source}. Redacted before sending to AI.`,
+      `${source}: this text looks like it contains a secret (${redactedCount} match(es)), so it is not translated and never sent to the AI.`,
     );
   }
 

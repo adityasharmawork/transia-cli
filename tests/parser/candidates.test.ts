@@ -498,3 +498,10 @@ describe("R9 / A3-6 — redaction text never becomes shipped copy", () => {
     expect(out.some((m) => /REDACTED/.test(m))).toBe(false);
   });
 });
+
+describe("R9 review — secret pattern boundaries", () => {
+  it("'sk-' inside a word isn't a secret (copy kept)", () => {
+    const src = `export function F() { return <p>Multitask-internationalization made simple</p>; }`;
+    expect(recordCandidates(src, "F.tsx").map((c) => c.sanitized)).toEqual(["Multitask-internationalization made simple"]);
+  });
+});

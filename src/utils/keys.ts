@@ -69,8 +69,33 @@ export function providerForKey(key: string): string | null {
   if (key.startsWith("sk-ant-")) return "anthropic";
   if (key.startsWith("AIza")) return "gemini";
   if (key.startsWith("xai-")) return "grok";
-  if (key.startsWith("sk-")) return "openai";
+  // Only OpenAI's own formats. Many OpenAI-COMPATIBLE services also issue `sk-`
+  // keys (OpenRouter `sk-or-`, DeepSeek, Moonshot, DashScope…) — those must
+  // never be sent to api.openai.com.
+  if (/^sk-(?:proj|svcacct|admin)-/.test(key) || (key.startsWith("sk-") && key.includes("T3BlbkFJ"))) return "openai";
   return null;
+}
+
+/**
+ * Refuse a key that clearly isn't `provider`'s: one whose prefix names another
+ * provider, or an OpenRouter key (OpenAI-compatible, but Transia would send it
+ * to api.openai.com). An unrecognised key for an explicit provider is allowed
+ * (formats change; the provider itself will reject a bad one).
+ */
+function assertKeyMatches(key: string, provider: string, envVar: string): void {
+  const owner = providerForKey(key);
+  if (owner && owner !== provider) {
+    throw new TransiaError(
+      ExitCode.CONFIG_ERROR,
+      `The key in ${envVar} looks like a ${owner} key, not ${provider}. Use ${DEFAULT_ENV_VARS[owner] ?? `"provider": "${owner}"`} for it.`,
+    );
+  }
+  if (key.startsWith("sk-or-")) {
+    throw new TransiaError(
+      ExitCode.CONFIG_ERROR,
+      `The key in ${envVar} is an OpenRouter key, which isn't an OpenAI key — Transia would send it to api.openai.com. Use an OpenAI, Anthropic, Gemini or Grok key.`,
+    );
+  }
 }
 
 export function loadApiKey(
@@ -92,6 +117,7 @@ export function loadApiKey(
       const key = process.env[envVar];
       if (key) {
         delete process.env[envVar];
+        assertKeyMatches(key, candidate, envVar);
         _activeKey = new SecureKey(key);
         _detectedProvider = candidate;
         logger.info(`Auto-detected provider: ${candidate} (from ${envVar})`);
@@ -143,6 +169,8 @@ export function loadApiKey(
     }
     _detectedProvider = detected;
     logger.info(`Auto-detected provider: ${detected} (from ${envVar})`);
+  } else {
+    assertKeyMatches(key, provider, envVar);
   }
 
   _activeKey = new SecureKey(key);

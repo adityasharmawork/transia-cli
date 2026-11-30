@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { relative } from "node:path";
+import { relative, resolve } from "node:path";
+import { readCatalogs } from "../output/reader.js";
 import { glob } from "glob";
 import ora from "ora";
 import chalk from "chalk";
@@ -57,7 +58,12 @@ export async function translateCommand(
   if (!options.dryRun && providerName !== "managed") {
     // A custom apiKeyEnv belongs to the CONFIGURED provider only: `--provider X`
     // must never send that key to X's host (audit C3-2).
-    const apiKeyEnv = providerName === config.provider.name ? config.provider.apiKeyEnv : undefined;
+    // (With provider "auto" the env var isn't tied to one provider; the key's own
+    // prefix is then checked against the override.)
+    const apiKeyEnv =
+      providerName === config.provider.name || config.provider.name === "auto"
+        ? config.provider.apiKeyEnv
+        : undefined;
     apiKey = loadApiKey(projectRoot, providerName, apiKeyEnv, config.providerPriority);
   } else if (!options.dryRun && providerName === "managed") {
     // Managed mode reads TRANSIA_PROJECT_API_KEY from the environment, so the
@@ -139,6 +145,24 @@ export async function translateCommand(
     if (allExtracted.size === 0) {
       logger.info("No translatable strings found in source files.");
       return;
+    }
+
+    // Older versions could ship a redaction placeholder as copy; applied keys stay
+    // referenced, so say so instead of letting "[…_REDACTED]" keep rendering (A3-6).
+    try {
+      const source = readCatalogs(resolve(projectRoot, config.output.path), config.output.format, [config.sourceLocale]).get(
+        config.sourceLocale,
+      ) ?? {};
+      const redacted = Object.keys(source).filter((k) => /_REDACTED\]/.test(source[k]));
+      if (redacted.length > 0) {
+        logger.warn(
+          `${redacted.length} catalog entr${redacted.length === 1 ? "y" : "ies"} in ${config.output.path}/${config.sourceLocale}.json ` +
+            `hold a "[…_REDACTED]" placeholder instead of real copy (e.g. "${redacted[0]}"). ` +
+            "Restore the original text in your source and catalogs.",
+        );
+      }
+    } catch {
+      // An unreadable catalog is reported where it's written.
     }
 
     // Step 3: Delta detection

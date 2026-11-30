@@ -82,7 +82,11 @@ export async function translateLocale(
       out.tokens += result.tokensUsed;
       translations = result.translations;
     } catch (error) {
-      if (error instanceof TransiaError && error.code === ExitCode.AUTH_ERROR) throw error;
+      // Auth / config errors (bad key, rejected project key) fail every batch the
+      // same way: stop now instead of sending — and failing — all of them.
+      if (error instanceof TransiaError && (error.code === ExitCode.AUTH_ERROR || error.code === ExitCode.CONFIG_ERROR)) {
+        throw error;
+      }
       // A malformed reply still cost tokens (often the most: a truncated one).
       if (error instanceof ResponseFormatError) out.tokens += error.tokensUsed;
       if (error instanceof ResponseFormatError && batch.length > 1 && depth < MAX_SPLIT_DEPTH) {

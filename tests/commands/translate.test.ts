@@ -193,3 +193,22 @@ describe("R9 — money + secrets", () => {
     expect(vi.mocked(loadApiKey).mock.calls[0][2]).toBeUndefined();
   });
 });
+
+describe("R9 review — command", () => {
+  it("M1: config 'auto' + apiKeyEnv still uses that env var with a --provider override", async () => {
+    const { loadApiKey } = await import("../../src/utils/keys");
+    const cfg = JSON.parse(readFileSync(join(root, "transia.config.json"), "utf8"));
+    cfg.provider = { name: "auto", apiKeyEnv: "MY_KEY" };
+    writeFileSync(join(root, "transia.config.json"), JSON.stringify(cfg));
+    vi.mocked(loadApiKey).mockClear();
+    await translateCommand(root, { provider: "openai" });
+    expect(vi.mocked(loadApiKey).mock.calls[0][2]).toBe("MY_KEY");
+  });
+
+  it("M3: warns when shipped catalogs still hold redaction placeholders from older runs", async () => {
+    mkdirSync(join(root, "locales"), { recursive: true });
+    writeFileSync(join(root, "locales", "en.json"), JSON.stringify({ paste_key_abc123: "[OPENAI_KEY_REDACTED]" }));
+    await translateCommand(root, {});
+    expect(out.join("\n")).toMatch(/REDACTED/);
+  });
+});
