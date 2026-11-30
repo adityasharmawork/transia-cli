@@ -56,6 +56,12 @@ function interpolationValueParts(c: Candidate, source: string): string[] {
 }
 
 /** Build the replacement text for a single recorded site. */
+/** `\`${lead}${call}${trail}\`` when the value had edge whitespace (kept outside t() — A3-1). */
+function withEdges(c: Candidate, call: string): string {
+  if (!c.edgeLead && !c.edgeTrail) return call;
+  return `\`${c.edgeLead ?? ""}\${${call}}${c.edgeTrail ?? ""}\``;
+}
+
 function buildReplacement(c: Candidate, tName: string, source: string): string {
   const key = generateKey(c.sanitized, c.hash);
 
@@ -86,15 +92,16 @@ function buildReplacement(c: Candidate, tName: string, source: string): string {
     // A template literal and a plural ternary already sit inside their own `{…}`
     // expression container; a compound run replaces raw JSX children, so it needs
     // wrapping braces.
-    return c.role === "jsx-compound" ? `{${callExpr}}` : callExpr;
+    return c.role === "jsx-compound" ? `{${callExpr}}` : withEdges(c, callExpr);
   }
 
   const call = `${tName}("${key}")`;
   // jsx-text and a bare attribute (attr="literal") need a container; an
   // attribute that already used {...} must not get doubled braces.
   if (c.role === "jsx-text") return `{${call}}`;
-  if (c.role === "jsx-attr") return c.attrExpressionContainer ? call : `{${call}}`;
-  return call;
+  const expr = withEdges(c, call);
+  if (c.role === "jsx-attr") return c.attrExpressionContainer ? expr : `{${expr}}`;
+  return expr;
 }
 
 /**
@@ -169,17 +176,25 @@ export function transformSource(
     return !!span && c.start >= span[0] && c.end <= span[1];
   };
   const paramSites = keep.some(inParams);
+  const keptBeforeHookFilter = keep.length;
   keep = keep.filter(
     (c) =>
       c.componentPath !== "" && !hookPlan.skippedComponents.has(c.componentPath) && !inParams(c),
   );
-  // A component whose only sites were parameter defaults (now dropped) must not
-  // get an unused hook — `noUnusedLocals` would fail the gate (audit A3-11).
-  const wired = new Set(keep.map((c) => c.componentPath));
-  const unwired = componentPaths.filter((p) => !wired.has(p) && !hookPlan.skippedComponents.has(p));
+  // Sites were dropped (parameter defaults, unwireable components): plan again
+  // from the KEPT sites only — no unused hook for a component left with none
+  // (A3-11), and a dropped site no longer blocks reusing an existing hook.
   const firstPlanSkips = hookPlan.skippedComponents;
-  if (unwired.length > 0) {
-    hookPlan = planHooks(source, [...wired], opts.format, firstSiteByComponent, sitesByComponent);
+  if (keep.length < keptBeforeHookFilter) {
+    const wired = [...new Set(keep.map((c) => c.componentPath))];
+    const first = new Map<string, number>();
+    const sites = new Map<string, number[]>();
+    for (const c of keep) {
+      const prev = first.get(c.componentPath);
+      if (prev === undefined || c.start < prev) first.set(c.componentPath, c.start);
+      sites.set(c.componentPath, [...(sites.get(c.componentPath) ?? []), c.start]);
+    }
+    hookPlan = planHooks(source, wired, opts.format, first, sites);
   }
   const skipped = [
     ...firstPlanSkips.keys(),

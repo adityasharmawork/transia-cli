@@ -27,10 +27,12 @@ describe("A3-1 — spaces inside string literals are never dropped", () => {
     expect(msgs(src).some((m) => m.includes("{a}") && m.includes("{b}"))).toBe(false);
   });
 
-  it("a lone literal with edge spaces is left alone (its space would be lost)", () => {
-    const src = `export function C({ isNew }: any) {\n  return <span>{isNew ? "New " : ""}Item</span>;\n}\n`;
+  it("a literal with edge spaces keeps them OUTSIDE t() (still translated, same render)", () => {
+    const src = `export function C({ isNew }: any) {\n  return <div><span>{isNew ? "New " : ""}Item</span><input placeholder="Search docs " /></div>;\n}\n`;
     const { output } = apply(src);
-    expect(output).toContain(`"New "`);
+    expect(output).toMatch(/isNew \? `\$\{t\("new_[0-9a-f]+"\)\} ` : ""/);
+    expect(output).toMatch(/placeholder=\{`\$\{t\("search_docs_[0-9a-f]+"\)\} `\}/);
+    expect(() => parses(output)).not.toThrow();
   });
 });
 
@@ -96,5 +98,56 @@ describe("A3-11 — no unused hook for a component whose only sites are paramete
     const a = output.slice(output.indexOf("export function A"), output.indexOf("export function B"));
     expect(a).not.toMatch(/useTranslations\(\)/);
     expect(output.slice(output.indexOf("export function B"))).toMatch(/useTranslations\(\)/);
+  });
+});
+
+describe("R10 review", () => {
+  it("#1 a '+' chain / template with edge spaces keeps them (Cart (3 items))", () => {
+    const src = "export function C({ count }: any) {\n  return <div><span>Cart{\" (\" + count + \" items)\"}</span><span>Bag{` (${count} items)`}</span></div>;\n}\n";
+    const { output } = apply(src);
+    expect(output).toMatch(/\{` \$\{t\("count_items_[0-9a-f]+", \{ count: count \}\)\}`\}/);
+    expect(() => parses(output)).not.toThrow();
+  });
+
+  it("#2 a nested component passed as a callback (items.map(Row)) isn't a host", () => {
+    const src = `export default function List({ items }: any) {\n  function Row(item: any) {\n    return <li key={item}>Open item</li>;\n  }\n  return <ul>{items.map(Row)}</ul>;\n}\n`;
+    const { output } = apply(src);
+    const row = output.slice(output.indexOf("function Row"), output.indexOf("return <ul>"));
+    expect(row).not.toMatch(/useTranslations\(\)/);
+    expect(output.indexOf("useTranslations()")).toBeLessThan(output.indexOf("function Row"));
+  });
+
+  it("…but a nested component used only as JSX is still a host", () => {
+    const src = `export default function List({ items }: any) {\n  function Row() {\n    return <li>Open item</li>;\n  }\n  return <ul><Row /></ul>;\n}\n`;
+    const { output } = apply(src);
+    const row = output.slice(output.indexOf("function Row"), output.indexOf("return <ul>"));
+    expect(row).toMatch(/useTranslations\(\)/);
+  });
+
+  it("M2: chain operands that may be nodes or hide English aren't lifted; numbers fold into text", () => {
+    expect(msgs(`export function C({ children, ok }: any) { return <div><p>{"Note: " + children}</p><p>{"Status: " + (ok ? "Active" : "Inactive")}</p></div>; }`)).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/\{children\}|\{value/)]),
+    );
+    expect(msgs(`export function C() { return <p>{"Version " + 2 + "." + 0 + " is out"}</p>; }`)).toEqual(["Version 2.0 is out"]);
+  });
+
+  it("M3: startContent / endContent are React nodes", () => {
+    const { output } = apply(`export function C({ startContent }: any) { return <button>{startContent} Save changes</button>; }`);
+    expect(output).not.toMatch(/startContent: startContent/);
+  });
+
+  it("M4: a dropped parameter-default site doesn't block reusing the existing hook", () => {
+    const src = `import { useTranslations } from "next-intl";\nexport function A({ icon = <span>Default icon</span> }: any) {\n  const t = useTranslations();\n  return <p>{icon} Welcome back friend</p>;\n}\n`;
+    const { output } = apply(src);
+    expect((output.match(/useTranslations\(\)/g) ?? []).length).toBe(1);
+  });
+
+  it("M5: a tag name ICU rejects falls back (no invalid message)", () => {
+    expect(msgs(`export function C() { return <p>Click the <My$Link>docs</My$Link> page now</p>; }`).some((m) => m.includes("<My$Link>"))).toBe(false);
+  });
+
+  it("M6: i18next templates with literal braces aren't extracted (they'd become placeholders)", () => {
+    const out = recordCandidates("export function C({ n }: any) { return <p title={`Use {curly} ${n} now`}>x</p>; }", "C.tsx", { richText: false, plural: false, icu: false }).map((c) => c.sanitized);
+    expect(out.some((m) => m.includes("{curly}"))).toBe(false);
   });
 });
