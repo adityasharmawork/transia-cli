@@ -93,6 +93,10 @@ export interface NextWidgetOptions {
   routing?: "cookie" | "prefix";
   /** Prefix mode: relative import of setup's i18n/navigation module from the component. */
   navigationImport?: string;
+  /** Prefix mode, TypeScript: relative import of i18n/routing, for the typed locale cast. */
+  routingImport?: string;
+  /** Emitting a .tsx component (adds the typed locale cast next-intl's router needs). */
+  typescript?: boolean;
 }
 
 /**
@@ -108,15 +112,24 @@ export function generateNextIntlWidget(
 ): string {
   validateLocales(locales);
   const localesList = locales.map((l) => `"${l}"`).join(", ");
-  const projectIdProp = publicKey ? ` projectId=${JSON.stringify(publicKey)}` : "";
+  // A JSX EXPRESSION, not a string attribute: JSX attribute strings don't process
+  // escapes, so a quote/backslash in the key would break the generated code.
+  const projectIdProp = publicKey ? ` projectId={${JSON.stringify(publicKey)}}` : "";
 
   if (opts.routing === "prefix") {
+    // next-intl's createNavigation types `locale` as the routing's locale union;
+    // the widget hands over a string → cast in TS (it would fail `next build`).
+    const typed = !!opts.typescript;
+    const routingImport = typed
+      ? `\nimport { routing } from "${opts.routingImport ?? "../i18n/routing"}";`
+      : "";
+    const localeArg = typed ? "newLocale as (typeof routing.locales)[number]" : "newLocale";
     return `"use client";
 
 import { TransiaWidget } from "transia-widget";
 import { createNextIntlProps } from "transia-widget/next-intl";
 import { useLocale } from "next-intl";
-import { useRouter, usePathname } from "${opts.navigationImport ?? "../i18n/navigation"}";
+import { useRouter, usePathname } from "${opts.navigationImport ?? "../i18n/navigation"}";${routingImport}
 
 export function TransiaLanguageSwitcher() {
   const locale = useLocale();
@@ -127,7 +140,7 @@ export function TransiaLanguageSwitcher() {
     locales: [${localesList}],
     currentLocale: locale,
     onLocaleChange: (newLocale) => {
-      router.replace(pathname, { locale: newLocale });
+      router.replace(pathname, { locale: ${localeArg} });
     },
   });
 
@@ -172,7 +185,9 @@ function generateI18nextWidget(
 ): string {
   validateLocales(locales);
   const localesList = locales.map((l) => `"${l}"`).join(", ");
-  const projectIdProp = publicKey ? ` projectId=${JSON.stringify(publicKey)}` : "";
+  // A JSX EXPRESSION, not a string attribute: JSX attribute strings don't process
+  // escapes, so a quote/backslash in the key would break the generated code.
+  const projectIdProp = publicKey ? ` projectId={${JSON.stringify(publicKey)}}` : "";
   return `import { TransiaWidget } from "transia-widget";
 import { createI18nextProps } from "transia-widget/i18next";
 import { useTranslation } from "react-i18next";
@@ -244,11 +259,13 @@ export function injectWidget(source: string, importPath: string, framework: "nex
     return { output: source, injected: false, reason: "the file doesn't parse" };
   }
   let already = false;
+  let hasImport = false;
   let providerClose: number | null = null;
-  let rootClose: number | null = null;
   let lastImportEnd = -1;
   for (const node of ast.program.body as any[]) {
-    if (node.type === "ImportDeclaration") lastImportEnd = Math.max(lastImportEnd, node.end);
+    if (node.type !== "ImportDeclaration") continue;
+    lastImportEnd = Math.max(lastImportEnd, node.end);
+    if (node.specifiers.some((sp: any) => sp.local?.name === "TransiaLanguageSwitcher")) hasImport = true;
   }
   traverse(ast, {
     JSXOpeningElement(p: any) {
@@ -260,32 +277,26 @@ export function injectWidget(source: string, importPath: string, framework: "nex
         providerClose = n.closingElement.start;
       }
     },
-    ReturnStatement(p: any) {
-      // The component's returned root: the first top-level `return <X>…</X>` of a function.
-      if (rootClose !== null) return;
-      let arg = p.node.argument;
-      while (arg?.type === "ParenthesizedExpression") arg = arg.expression;
-      if ((arg?.type === "JSXElement" && arg.closingElement) || arg?.type === "JSXFragment") {
-        rootClose = arg.type === "JSXFragment" ? arg.closingFragment.start : arg.closingElement.start;
-      }
-    },
   });
   if (already) return { output: source, injected: false, reason: "already present" };
 
-  const at = framework === "nextjs" ? providerClose : rootClose;
+  const at = framework === "nextjs" ? providerClose : appRootClose(ast);
   if (at === null) {
+    const hasProviderName = /\bNextIntlClientProvider\b/.test(source);
     return {
       output: source,
       injected: false,
       reason:
         framework === "nextjs"
-          ? "no <NextIntlClientProvider> in the layout — run `transia setup` first"
-          : "couldn't find the component's returned root element",
+          ? hasProviderName
+            ? "the <NextIntlClientProvider> here has no children slot (self-closing / member / in another file) — add the widget inside it by hand"
+            : "no <NextIntlClientProvider> in the layout — run `transia setup` first"
+          : "couldn't find the App component's own returned root element (or it is a <Routes> root)",
     };
   }
-
   const eol = source.includes("\r\n") ? "\r\n" : "\n";
   const importLine = `import { TransiaLanguageSwitcher } from "${importPath}";`;
+  // An existing import is reused — a second one would be a duplicate binding.
   const directivesEnd = ((ast.program as any).directives ?? []).reduce((m: number, d: any) => Math.max(m, d.end), -1);
   const importAfter = Math.max(lastImportEnd, directivesEnd);
   const importPos = importAfter >= 0 ? importAfter : 0;
@@ -293,13 +304,61 @@ export function injectWidget(source: string, importPath: string, framework: "nex
 
   // Edits applied back-to-front so earlier offsets stay valid.
   let output = source.slice(0, at) + "<TransiaLanguageSwitcher />" + source.slice(at);
-  output = output.slice(0, importPos) + importText + output.slice(importPos);
+  if (!hasImport) output = output.slice(0, importPos) + importText + output.slice(importPos);
   try {
     parseJsx(output);
   } catch {
     return { output: source, injected: false, reason: "the edit would not re-parse" };
   }
   return { output, injected: true };
+}
+
+/** Router roots that only accept <Route> children — never inject into them. */
+const ROUTER_ROOTS = new Set(["Routes", "Switch"]);
+
+/**
+ * Where to insert in a React App: before the closing tag of the root element
+ * that the APP component itself renders — its default export / `App` function's
+ * FINAL top-level return (or expression body). Not the first JSX return in the
+ * file, which could be a helper component, an early `if (loading) return …`, or a
+ * module-level `.map` (R5b review). Null when there's no safe spot.
+ */
+function appRootClose(ast: any): number | null {
+  const body = ast.program.body as any[];
+  const fnByName = new Map<string, any>();
+  for (const n of body) {
+    const decl = n.type === "ExportNamedDeclaration" ? n.declaration : n;
+    if (decl?.type === "FunctionDeclaration" && decl.id) fnByName.set(decl.id.name, decl);
+    if (decl?.type === "VariableDeclaration") {
+      for (const d of decl.declarations) {
+        if (d.id?.type === "Identifier" && (d.init?.type === "ArrowFunctionExpression" || d.init?.type === "FunctionExpression")) {
+          fnByName.set(d.id.name, d.init);
+        }
+      }
+    }
+  }
+  let app: any = null;
+  for (const n of body) {
+    if (n.type !== "ExportDefaultDeclaration") continue;
+    const d = n.declaration;
+    if (d.type === "FunctionDeclaration" || d.type === "ArrowFunctionExpression" || d.type === "FunctionExpression") app = d;
+    else if (d.type === "Identifier") app = fnByName.get(d.name) ?? null;
+  }
+  app ??= fnByName.get("App") ?? null;
+  if (!app) return null;
+
+  let root: any = null;
+  if (app.body?.type === "BlockStatement") {
+    const returns = app.body.body.filter((st: any) => st.type === "ReturnStatement");
+    root = returns.length > 0 ? returns[returns.length - 1].argument : null;
+  } else {
+    root = app.body;
+  }
+  while (root?.type === "ParenthesizedExpression") root = root.expression;
+  if (root?.type === "JSXFragment") return root.closingFragment.start;
+  if (root?.type !== "JSXElement" || !root.closingElement) return null;
+  if (ROUTER_ROOTS.has(root.openingElement.name?.name)) return null;
+  return root.closingElement.start;
 }
 
 /** A relative module specifier from `fromDir` to `toFile` (extension dropped). */
@@ -361,34 +420,54 @@ export async function widgetCommand(
   mkdirSync(componentsDir, { recursive: true });
 
   // A JavaScript project (no tsconfig) gets .jsx — a .tsx file there would make
-  // Next try to set up TypeScript.
-  const ext = existsSync(resolve(projectRoot, "tsconfig.json")) ? ".tsx" : ".jsx";
-  const widgetPath = resolve(componentsDir, `TransiaLanguageSwitcher${ext}`);
-  const navigationFile = ["ts", "tsx", "js", "jsx"]
-    .map((e) => resolve(projectRoot, "i18n", `navigation.${e}`))
+  // Next try to set up TypeScript. An existing component (either extension) is
+  // reused, so a re-run never writes a second copy next to the first.
+  const typescript = existsSync(resolve(projectRoot, "tsconfig.json"));
+  const existingWidget = [".tsx", ".jsx"]
+    .map((e) => resolve(componentsDir, `TransiaLanguageSwitcher${e}`))
     .find((f) => existsSync(f));
-  if (config.output.format === "next-intl" && config.routing === "prefix" && !navigationFile) {
-    logger.warn("Prefix routing is configured but i18n/navigation.ts is missing — run `transia setup --seo` first.");
+  const widgetPath = existingWidget ?? resolve(componentsDir, `TransiaLanguageSwitcher${typescript ? ".tsx" : ".jsx"}`);
+  const i18nFile = (name: string) =>
+    ["ts", "tsx", "js", "jsx"].map((e) => resolve(projectRoot, "i18n", `${name}.${e}`)).find((f) => existsSync(f));
+  const navigationFile = i18nFile("navigation");
+  // Prefix (SEO) mode is detected from the project itself too: `setup --seo`
+  // didn't use to persist routing: "prefix", and a cookie-mode widget can't
+  // switch locale on /es/… routes (R5b review).
+  const prefixMode =
+    config.routing === "prefix" ||
+    !!navigationFile ||
+    existsSync(resolve(projectRoot, "app", "[locale]")) ||
+    existsSync(resolve(projectRoot, "src", "app", "[locale]"));
+  if (config.output.format === "next-intl" && prefixMode && !navigationFile) {
+    logger.warn("Prefix routing is in use but i18n/navigation.ts is missing — run `transia setup --seo` first.");
   }
-  if (!existsSync(widgetPath)) {
+  // A component written by the old generator imported "@/i18n/routing" and never
+  // compiled — regenerate it rather than keep a broken file.
+  const stale = existingWidget ? readFileSync(existingWidget, "utf-8").includes("@/i18n/routing") : false;
+  if (!existingWidget || stale) {
     const publicKey = (config as Record<string, unknown>).publicKey as
       | string
       | undefined;
     const widgetContent =
       config.output.format === "next-intl"
         ? generateNextIntlWidget(allLocales, publicKey, {
-            routing: config.routing === "prefix" ? "prefix" : "cookie",
+            routing: prefixMode ? "prefix" : "cookie",
             navigationImport: relativeImport(
               componentsDir,
               navigationFile ?? resolve(projectRoot, "i18n", "navigation.ts"),
             ),
+            routingImport: relativeImport(
+              componentsDir,
+              i18nFile("routing") ?? resolve(projectRoot, "i18n", "routing.ts"),
+            ),
+            typescript: widgetPath.endsWith(".tsx"),
           })
         : generateI18nextWidget(allLocales, publicKey);
 
     writeFileSync(widgetPath, widgetContent, "utf-8");
-    created.push(widgetPath.replace(projectRoot + "/", ""));
+    created.push(`${relative(projectRoot, widgetPath)}${stale ? " (regenerated)" : ""}`);
   } else {
-    logger.info("TransiaLanguageSwitcher.tsx already exists, skipping.");
+    logger.info(`${relative(projectRoot, widgetPath)} already exists, skipping.`);
   }
 
   // 3. Inject widget into layout/app file
@@ -402,6 +481,7 @@ export async function widgetCommand(
   }
 
   let injected = false;
+  let alreadyPresent = false;
   if (layoutFile) {
     const source = readFileSync(layoutFile, "utf-8");
     const result = injectWidget(source, relativeImport(dirname(layoutFile), widgetPath), framework);
@@ -414,7 +494,9 @@ export async function widgetCommand(
         relative(projectRoot, layoutFile),
       );
       injected = safeWriteFile(layoutFile, result.output, { backupPath }) === "written";
-    } else if (result.reason !== "already present") {
+    } else if (result.reason === "already present") {
+      alreadyPresent = true;
+    } else {
       logger.warn(`Could not auto-inject <TransiaLanguageSwitcher />: ${result.reason}.`);
     }
     if (injected) {
@@ -431,9 +513,11 @@ export async function widgetCommand(
     );
   }
 
-  // Summary
+  // Summary — say what actually happened (R5b review).
   console.log("");
-  console.log(chalk.green.bold("  Language switcher widget added!"));
+  if (injected) console.log(chalk.green.bold("  Language switcher widget added!"));
+  else if (alreadyPresent) console.log(chalk.green.bold("  The language switcher is already in place."));
+  else console.log(chalk.yellow.bold("  Language switcher component created — one manual step left."));
   console.log("");
 
   if (created.length > 0) {
@@ -452,7 +536,7 @@ export async function widgetCommand(
   );
   console.log("");
 
-  if (!injected && layoutFile) {
+  if (!injected && !alreadyPresent) {
     console.log(chalk.yellow.bold("  Manual step required:"));
     console.log("");
     console.log(
@@ -461,11 +545,17 @@ export async function widgetCommand(
     console.log("");
     console.log(
       chalk.dim(
-        `    import { TransiaLanguageSwitcher } from "${framework === "nextjs" ? "@/components" : "./components"}/TransiaLanguageSwitcher";`,
+        `    import { TransiaLanguageSwitcher } from "${layoutFile ? relativeImport(dirname(layoutFile), widgetPath) : relative(projectRoot, widgetPath).replace(/\.(tsx|jsx)$/, "")}";`,
       ),
     );
     console.log("");
-    console.log(chalk.dim("    // Inside your layout/App return:"));
+    console.log(
+      chalk.dim(
+        framework === "nextjs"
+          ? "    // Inside <NextIntlClientProvider> in your layout:"
+          : "    // Inside the element your App component returns:",
+      ),
+    );
     console.log(chalk.dim("    <TransiaLanguageSwitcher />"));
     console.log("");
   }

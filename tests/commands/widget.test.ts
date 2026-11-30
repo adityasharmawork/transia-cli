@@ -117,3 +117,98 @@ describe("widgetCommand end to end (transia-widget already installed)", () => {
     expect(existsSync(join(root, "components", "TransiaLanguageSwitcher.tsx"))).toBe(false);
   });
 });
+
+describe("R5b review", () => {
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "transia-widget2-"));
+    writeFileSync(
+      join(root, "package.json"),
+      JSON.stringify({ dependencies: { next: "15.0.0", "next-intl": "4.0.0", "transia-widget": "1.0.0" } }),
+    );
+    writeFileSync(
+      join(root, "transia.config.json"),
+      JSON.stringify({ version: 2, sourceLocale: "en", targetLocales: ["es"], provider: { name: "gemini" }, include: ["app/**/*.tsx"], exclude: [], output: { format: "next-intl", path: "locales" } }),
+    );
+    writeFileSync(join(root, "tsconfig.json"), "{}");
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+  it("#1 a project laid out by setup --seo gets the prefix widget even without routing in config", async () => {
+    mkdirSync(join(root, "i18n"), { recursive: true });
+    writeFileSync(join(root, "i18n", "navigation.ts"), "export {};\n");
+    mkdirSync(join(root, "app", "[locale]"), { recursive: true });
+    writeFileSync(join(root, "app", "[locale]", "layout.tsx"), localeLayoutTemplate());
+    await widgetCommand(root, {});
+    const comp = readFileSync(join(root, "components", "TransiaLanguageSwitcher.tsx"), "utf-8");
+    expect(comp).toContain(`from "../i18n/navigation"`);
+    expect(comp).not.toContain("NEXT_LOCALE");
+    expect(comp).toMatch(/as \(typeof routing\.locales\)\[number\]/); // #3 typed locale for TS
+  });
+
+  it("#2 React: the widget goes into App's own final return, not a helper / early return / module map", () => {
+    const src = `function Header() { return <header>Top</header>; }
+const ITEMS = [1, 2].map((i) => { return <li key={i}>Row</li>; });
+export default function App({ loading }: any) {
+  if (loading) return <Spinner></Spinner>;
+  return (
+    <main>
+      <Header />
+    </main>
+  );
+}`;
+    const r = injectWidget(src, "./components/TransiaLanguageSwitcher", "react");
+    expect(r.injected).toBe(true);
+    expect(r.output).toMatch(/<Header \/>\s*<TransiaLanguageSwitcher \/>\s*<\/main>/);
+    expect(r.output).toContain("<header>Top</header>");
+    expect(r.output).toContain("<Spinner></Spinner>");
+  });
+
+  it("#2 React: a <Routes> root is not injected into (React Router only allows <Route> children)", () => {
+    const src = `export default function App() { return (<Routes><Route path="/" element={<Home />} /></Routes>); }`;
+    expect(injectWidget(src, "./components/TransiaLanguageSwitcher", "react").injected).toBe(false);
+  });
+
+  it("minor: an existing import is reused (no duplicate binding)", () => {
+    const layout = wrapLayoutForNextIntl(
+      `import { TransiaLanguageSwitcher } from "../components/TransiaLanguageSwitcher";\nexport default function RootLayout({ children }: { children: React.ReactNode }) {\n  return (<html><body>{children}</body></html>);\n}\n`,
+    ).output;
+    const r = injectWidget(layout, "../components/TransiaLanguageSwitcher", "nextjs");
+    expect(r.injected).toBe(true);
+    expect((r.output.match(/import \{ TransiaLanguageSwitcher \}/g) ?? []).length).toBe(1);
+    expect(parsesOk(r.output)).toBe(true);
+  });
+
+  it("minor: a component left by the old broken generator is regenerated", async () => {
+    mkdirSync(join(root, "components"), { recursive: true });
+    writeFileSync(join(root, "components", "TransiaLanguageSwitcher.tsx"), `import { useRouter } from "@/i18n/routing";\n`);
+    mkdirSync(join(root, "app"), { recursive: true });
+    writeFileSync(join(root, "app", "layout.tsx"), `export default function RootLayout({ children }: any) { return <html><body>{children}</body></html>; }\n`);
+    await widgetCommand(root, {});
+    expect(readFileSync(join(root, "components", "TransiaLanguageSwitcher.tsx"), "utf-8")).not.toContain("@/i18n/routing");
+  });
+
+  it("minor: a publicKey with quotes still yields valid code", () => {
+    expect(parsesOk(generateNextIntlWidget(["en"], `pk_"weird\\key`, { routing: "cookie" }))).toBe(true);
+  });
+});
+
+describe("R5b review — setup --seo persists routing: prefix", () => {
+  it("writes routing: \"prefix\" into transia.config.json (other keys untouched)", async () => {
+    const { setupCommand } = await import("../../src/commands/setup");
+    const r = mkdtempSync(join(tmpdir(), "transia-seo-"));
+    try {
+      writeFileSync(join(r, "package.json"), JSON.stringify({ dependencies: { next: "15.0.0", "next-intl": "4.0.0" } }));
+      const cfg = { version: 2, sourceLocale: "en", targetLocales: ["es"], provider: { name: "gemini" }, include: ["app/**/*.tsx"], exclude: [], output: { format: "next-intl", path: "locales" } };
+      writeFileSync(join(r, "transia.config.json"), JSON.stringify(cfg, null, 2));
+      mkdirSync(join(r, "app"), { recursive: true });
+      writeFileSync(join(r, "app", "layout.tsx"), `export default function RootLayout({ children }: any) { return (<html><body>{children}</body></html>); }\n`);
+      await setupCommand(r, { seo: true });
+      const after = JSON.parse(readFileSync(join(r, "transia.config.json"), "utf-8"));
+      expect(after.routing).toBe("prefix");
+      expect(after.provider).toEqual(cfg.provider);
+    } finally {
+      rmSync(r, { recursive: true, force: true });
+    }
+  });
+});
