@@ -137,3 +137,58 @@ describe("BA-8: --dry-run reports only what a real run would write", () => {
     expect(text).toMatch(/1 file\(s\) skipped/);
   });
 });
+
+describe("R8b review", () => {
+  it("#1 a pre-existing SYNTAX error (tsc then skips all type checking) makes the gate inconclusive — never 'passed'", async () => {
+    const root = mk({ "page.tsx": PAGE, "wip.tsx": "export const = ;\n" });
+    await applyCommand(root, {});
+    const text = out.join("\n");
+    expect(text).not.toMatch(/Type check passed/);
+    expect(text).toMatch(/inconclusive/i);
+    expect(readFileSync(join(root, "src", "page.tsx"), "utf8")).toContain("useTranslations"); // kept for review
+  }, 60_000);
+
+  it("#2 a solution-style tsconfig (Vite: files [] + references) is really checked", async () => {
+    const src = `function Btn(p: { label: "Save" | "Cancel" }) {\n  return <button>{p.label}</button>;\n}\nexport function Page() {\n  return <Btn label="Save" />;\n}\n`;
+    const root = mk({ "page.tsx": src });
+    const app = readFileSync(join(root, "tsconfig.json"), "utf8");
+    writeFileSync(join(root, "tsconfig.app.json"), app);
+    writeFileSync(join(root, "tsconfig.node.json"), JSON.stringify({ compilerOptions: { noEmit: true }, include: [] }));
+    writeFileSync(
+      join(root, "tsconfig.json"),
+      `{\n  // Vite template\n  "files": [],\n  "references": [{ "path": "./tsconfig.app.json" }, { "path": "./tsconfig.node.json" }]\n}\n`,
+    );
+    const err = await applyCommand(root, {}).catch((e) => e);
+    expect(err?.message ?? "").toMatch(/restored 1 file/);
+    expect(readFileSync(join(root, "src", "page.tsx"), "utf8")).toBe(src);
+  }, 60_000);
+
+  it("a dry run doesn't promise a file outside the project root (the real run refuses it)", async () => {
+    const root = mk({ "page.tsx": PAGE });
+    const shared = join(root, "..", `shared-${Date.now()}`);
+    mkdirSync(shared);
+    roots.push(shared);
+    writeFileSync(join(shared, "Card.tsx"), PAGE);
+    const cfg = JSON.parse(readFileSync(join(root, "transia.config.json"), "utf8"));
+    cfg.include = [`../${shared.split(/[\\/]/).pop()}/*.tsx`];
+    writeFileSync(join(root, "transia.config.json"), JSON.stringify(cfg));
+    await applyCommand(root, { dryRun: true });
+    const text = out.join("\n");
+    expect(text).not.toMatch(/Would apply/);
+    expect(text).toMatch(/1 file\(s\) skipped/);
+  });
+});
+
+describe("R8b review — helpers", () => {
+  it("parses file-less diagnostics (tsconfig/options errors)", async () => {
+    const { parseTscDiagnostics } = await import("../../src/transform/typecheck");
+    expect(parseTscDiagnostics("error TS5101: Option 'baseUrl' is deprecated.").map((d) => d.code)).toEqual(["TS5101"]);
+  });
+  it("syntax / options / crash diagnostics make a baseline inconclusive; type errors don't", async () => {
+    const { inconclusiveReason, parseTscDiagnostics } = await import("../../src/transform/typecheck");
+    expect(inconclusiveReason(parseTscDiagnostics("src/a.ts(1,1): error TS2322: x"))).toBeNull();
+    expect(inconclusiveReason(parseTscDiagnostics("src/w.ts(1,14): error TS1134: Variable declaration expected."))).toMatch(/syntax/);
+    expect(inconclusiveReason(parseTscDiagnostics("error TS5101: Option 'baseUrl' is deprecated."))).toMatch(/config/);
+    expect(inconclusiveReason([{ file: "(tsc)", line: 0, code: "TSC", message: "crashed", text: "tsc: crashed" }])).toMatch(/tsc/);
+  });
+});

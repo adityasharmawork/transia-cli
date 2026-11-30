@@ -11,3 +11,18 @@ const WINDOWS_SHIMS = new Set(["npm", "pnpm", "yarn", "npx"]);
 export function needsShell(cmd: string, platform: NodeJS.Platform = process.platform): boolean {
   return platform === "win32" && WINDOWS_SHIMS.has(cmd);
 }
+
+/**
+ * How to spawn `cmd args…`: directly everywhere, except a Windows shim, which
+ * runs as ONE command string through the shell (an args array with
+ * `shell: true` is deprecated — DEP0190 — and joined unescaped anyway).
+ */
+export function spawnCommand(
+  cmd: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+): { file: string; args: string[]; shell: boolean } {
+  return needsShell(cmd, platform)
+    ? { file: [cmd, ...args].join(" "), args: [], shell: true }
+    : { file: cmd, args, shell: false };
+}

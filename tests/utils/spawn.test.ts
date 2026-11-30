@@ -16,3 +16,11 @@ describe("needsShell", () => {
     expect(needsShell(process.execPath, "win32")).toBe(false);
   });
 });
+
+describe("spawnCommand", () => {
+  it("on Windows a shim runs as ONE command string through the shell (no DEP0190)", async () => {
+    const { spawnCommand } = await import("../../src/utils/spawn");
+    expect(spawnCommand("npm", ["install", "next-intl"], "win32")).toEqual({ file: "npm install next-intl", args: [], shell: true });
+    expect(spawnCommand("npm", ["install", "next-intl"], "linux")).toEqual({ file: "npm", args: ["install", "next-intl"], shell: false });
+  });
+});

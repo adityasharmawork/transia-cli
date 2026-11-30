@@ -1,7 +1,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { resolve, relative } from "node:path";
 import { execFileSync } from "node:child_process";
-import { runTypecheck, newDiagnostics, type TscDiagnostic } from "../transform/typecheck.js";
+import { runTypecheck, newDiagnostics, inconclusiveReason, type TscDiagnostic } from "../transform/typecheck.js";
 import { glob } from "glob";
 import ora from "ora";
 import chalk from "chalk";
@@ -323,6 +323,13 @@ export async function applyCommand(
       logger.warn(`Skipped ${relPath}: the transform would not re-parse.`);
       continue;
     }
+    if (backupPathFor(projectRoot, backupDir, file) === null) {
+      // Outside the project root (e.g. an include glob like ../shared/**): its
+      // backup would escape the backup set, so it is never rewritten.
+      skippedFiles.push(relPath);
+      logger.warn(`Skipped ${relPath}: it is outside the project root, so it can't be backed up safely.`);
+      continue;
+    }
     plans.push({ file, relPath, source, output: result.output, wrapped: result.wrapped });
   }
   applySpinner.succeed(`Processed ${uniqueFiles.length} files`);
@@ -346,10 +353,17 @@ export async function applyCommand(
         gateSkipped = run.reason;
         tcSpinner.stop();
       } else {
-        baseline = run.diagnostics;
-        tcSpinner.succeed(
-          baseline.length === 0 ? "Project type-checks cleanly" : `Project has ${baseline.length} existing type error(s)`,
-        );
+        const why = inconclusiveReason(run.diagnostics);
+        if (why) {
+          // tsc checks no types at all in this state: "no new errors" would be a lie.
+          gateSkipped = `the type check is inconclusive — ${why}`;
+          tcSpinner.stop();
+        } else {
+          baseline = run.diagnostics;
+          tcSpinner.succeed(
+            baseline.length === 0 ? "Project type-checks cleanly" : `Project has ${baseline.length} existing type error(s)`,
+          );
+        }
       }
     }
 
@@ -375,7 +389,7 @@ export async function applyCommand(
 
     // 4) Gate: only errors apply INTRODUCED roll back — and the user sees them (E2-12).
     if (gateSkipped && modified.length > 0) {
-      logger.warn(`Skipped the type-check gate: ${gateSkipped}. Review the changes with \`git diff\`.`);
+      logger.warn(`Skipped the type-check gate: ${gateSkipped}. Your changes are kept — review them with \`git diff\`.`);
     }
     if (baseline && modified.length > 0) {
       const tcSpinner = ora("Type-checking the changes...").start();
