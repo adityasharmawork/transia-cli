@@ -2,8 +2,15 @@ import { loadCredentials } from "../state/credentials.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { DEFAULT_TIMEOUT_MS } from "../utils/retry.js";
+import { forgetVerification } from "../state/verify-cache.js";
 
 const DEFAULT_API_URL = "https://transia.dev";
+
+/**
+ * Session verification is a tiny request that gates EVERY command; a blackholed
+ * network must not hang `transia status` for the 2-minute translation timeout.
+ */
+export const VERIFY_TIMEOUT_MS = 15_000;
 
 let _httpWarningShown = false;
 
@@ -70,17 +77,21 @@ export async function apiRequest<T>(
     method?: string;
     body?: Record<string, unknown>;
     auth?: boolean;
+    /** Bearer to send instead of the active one (login re-checking a saved credential). */
+    token?: string;
+    timeoutMs?: number;
   } = {},
 ): Promise<T> {
-  const { method = "GET", body, auth = true } = options;
+  const { method = "GET", body, auth = true, token, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
   const url = `${getApiUrl(auth)}${path}`;
 
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
 
-  if (auth) {
-    headers["Authorization"] = `Bearer ${getAuthToken()}`;
+  const bearer = auth ? (token ?? getAuthToken()) : undefined;
+  if (bearer) {
+    headers["Authorization"] = `Bearer ${bearer}`;
   }
 
   let res: Response;
@@ -92,14 +103,14 @@ export async function apiRequest<T>(
       // Never follow a redirect on an authenticated call: a 3xx to another host
       // (e.g. apex→www) would strip or forward the bearer token. Fail loudly.
       redirect: "error",
-      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
     const name = (err as Error)?.name;
     if (name === "TimeoutError") {
       throw new TransiaError(
         ExitCode.NETWORK_ERROR,
-        `API request to ${path} timed out after ${Math.round(DEFAULT_TIMEOUT_MS / 1000)}s.`,
+        `API request to ${path} timed out after ${Math.round(timeoutMs / 1000)}s.`,
       );
     }
     throw new TransiaError(
@@ -111,6 +122,9 @@ export async function apiRequest<T>(
 
   if (!res.ok) {
     if (res.status === 401) {
+      // The server just rejected this session: a cached "verified recently"
+      // marker must not let the next command skip the check (audit R6).
+      if (bearer) forgetVerification(bearer);
       throw new TransiaError(
         ExitCode.AUTH_ERROR,
         "Authentication failed. Run `transia login` to re-authenticate.",
@@ -149,8 +163,8 @@ export async function pollCliSession(
   });
 }
 
-export async function verifyAuth(): Promise<{ valid: boolean; email: string }> {
-  return apiRequest("/api/auth/verify", { method: "POST" });
+export async function verifyAuth(token?: string): Promise<{ valid: boolean; email: string }> {
+  return apiRequest("/api/auth/verify", { method: "POST", token, timeoutMs: VERIFY_TIMEOUT_MS });
 }
 
 export async function createProject(data: {
