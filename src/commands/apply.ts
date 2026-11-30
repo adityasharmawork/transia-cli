@@ -64,7 +64,9 @@ function buildReplacement(c: Candidate, tName: string, source: string): string {
     const parts: string[] = [];
     for (const tag of c.richTags ?? []) {
       parts.push(
-        `${tag.name}: (chunks) => ${source.slice(tag.openStart, tag.openEnd)}{chunks}</${tag.elementName}>`,
+        tag.voidTag
+          ? `${tag.name}: () => ${source.slice(tag.openStart, tag.openEnd)}`
+          : `${tag.name}: (chunks) => ${source.slice(tag.openStart, tag.openEnd)}{chunks}</${tag.elementName}>`,
       );
     }
     parts.push(...interpolationValueParts(c, source));

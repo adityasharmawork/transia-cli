@@ -74,7 +74,7 @@ export interface Candidate {
    * `openStart`/`openEnd` slice to the element's opening tag (`<a href="/x">`);
    * `elementName` is the real tag for the closing tag of the render function.
    */
-  richTags?: { name: string; openStart: number; openEnd: number; elementName: string }[];
+  richTags?: { name: string; openStart: number; openEnd: number; elementName: string; voidTag?: boolean }[];
 }
 
 const COMPARISON_OPERATORS = new Set(["==", "===", "!=", "!==", "<", ">", "<=", ">="]);
@@ -707,122 +707,146 @@ function assignInterpNames(
   return { names, interpolations };
 }
 
-interface CompoundRun {
-  message: string;
-  interpolations: NonNullable<Candidate["interpolations"]>;
-  start: number;
-  end: number;
+/**
+ * The value a `{…}` child renders VERBATIM when it is a static string —
+ * `{" "}` (Prettier inserts one on every wrapped line), `{"text"}`, or a
+ * template with no `${}` — or null. React renders it exactly, so it joins the
+ * surrounding text instead of breaking the sentence apart (audit E2-2).
+ */
+function staticStringValue(expr: any): string | null {
+  if (expr?.type === "StringLiteral") return expr.value;
+  if (expr?.type === "TemplateLiteral" && expr.expressions.length === 0) {
+    return expr.quasis.map((q: any) => q.value.cooked ?? q.value.raw).join("");
+  }
+  return null;
+}
+
+/** Methods that turn a value into display text (a primitive) — safe as an ICU value. */
+const FORMAT_METHODS = new Set([
+  "toLocaleDateString",
+  "toLocaleTimeString",
+  "toLocaleString",
+  "toFixed",
+  "toPrecision",
+  "toString",
+  "toUpperCase",
+  "toLowerCase",
+  "trim",
+  "join",
+  "format",
+]);
+
+/** A plain name for a value expression's placeholder (`user.name` → name), or null. */
+function valueNameOf(node: any): string | null {
+  if (!node) return null;
+  if (node.type === "Identifier") return node.name;
+  if (
+    (node.type === "MemberExpression" || node.type === "OptionalMemberExpression") &&
+    !node.computed &&
+    node.property?.type === "Identifier"
+  ) {
+    return node.property.name;
+  }
+  return null;
 }
 
 /**
- * If a JSX element/fragment's DIRECT children form a single translatable
- * message — real text interleaved with simple `{identifier}`/`{member}`
- * interpolations and NO nested elements — assemble it into one ICU message with
- * `{name}` placeholders and return the overwrite span. Returns null otherwise:
- *   - pure text (no interpolation) → the per-node JSXText path handles it;
- *   - a nested JSX element present → rich text, deferred to F4;
- *   - any non-simple expression (call/ternary/literal/…) → fall back, so we
- *     never truncate differently than today or invent a bad placeholder.
- * `{/* … *\/}` comment containers are ignored (neither counted nor disqualifying).
+ * The placeholder base name for an interpolation that is safe to move into the
+ * `t()` values object, or null to fall back. next-intl values must be PRIMITIVES,
+ * so besides plain identifiers / members, only calls that clearly produce display
+ * text qualify: `formatDate(renewal)` / `formatPrice(x)` / `String(n)` and
+ * `renewal.toLocaleDateString(…)` / `price.toFixed(2)` / `fmt.format(n)` (audit
+ * E2-2). Anything that might render markup (`renderLink()`, `.map(…)`, a
+ * ternary, JSX) is NOT lifted.
  */
-function jsxCompoundRun(node: any, source: string, icu = true): CompoundRun | null {
-  const children: any[] = node?.children ?? [];
-  if (children.length === 0) return null;
-
-  let exprCount = 0;
-  let translatableTextCount = 0;
-
-  for (const child of children) {
-    const t = child.type;
-    if (t === "JSXText") {
-      if (isTranslatableString(child.value.trim())) translatableTextCount++;
-      continue;
-    }
-    if (t === "JSXExpressionContainer") {
-      const expr = child.expression;
-      if (expr?.type === "JSXEmptyExpression") continue; // {/* comment */}
-      if (simpleInterpName(expr) === null) return null; // complex expr → not F5
-      exprCount++;
-      continue;
-    }
-    return null; // JSXElement / JSXFragment / spread / etc. → not F5
+function valueInterpName(expr: any): string | null {
+  const plain = valueNameOf(expr);
+  if (plain) return plain;
+  if (expr?.type !== "CallExpression" && expr?.type !== "OptionalCallExpression") return null;
+  const callee = expr.callee;
+  const arg0 = expr.arguments?.[0];
+  if (
+    (callee?.type === "MemberExpression" || callee?.type === "OptionalMemberExpression") &&
+    !callee.computed &&
+    callee.property?.type === "Identifier" &&
+    FORMAT_METHODS.has(callee.property.name)
+  ) {
+    // `fmt.format(n)` names the formatted argument; `x.toFixed(2)` names `x`.
+    if (callee.property.name === "format") return valueNameOf(arg0) ?? "value";
+    return valueNameOf(callee.object) ?? "value";
   }
-
-  if (exprCount === 0) return null; // pure text → existing JSXText path
-  if (translatableTextCount === 0) return null; // only placeholders/punctuation
-
-  const isContent = (child: any): boolean => {
-    if (child.type === "JSXText") return child.value.trim().length > 0;
-    if (child.type === "JSXExpressionContainer")
-      return child.expression?.type !== "JSXEmptyExpression";
-    return false;
-  };
-  const firstIdx = children.findIndex(isContent);
-  let lastIdx = -1;
-  for (let i = children.length - 1; i >= 0; i--) {
-    if (isContent(children[i])) {
-      lastIdx = i;
-      break;
-    }
+  if (callee?.type === "Identifier" && /^(?:format[A-Z0-9_]\w*|format|fmt[A-Z0-9_]\w*|String|Number)$/.test(callee.name)) {
+    return valueNameOf(arg0) ?? "value";
   }
-  if (firstIdx < 0 || lastIdx < firstIdx) return null;
-
-  // Span: the first/last content child, trimming only the OUTER whitespace so
-  // surrounding indentation stays in the source, outside the `{t()}`.
-  const firstChild = children[firstIdx];
-  const lastChild = children[lastIdx];
-  const start =
-    firstChild.type === "JSXText"
-      ? firstChild.start + jsxTextEdges(firstChild, source).leading
-      : firstChild.start;
-  const end =
-    lastChild.type === "JSXText"
-      ? lastChild.end - jsxTextEdges(lastChild, source).trailing
-      : lastChild.end;
-
-  // Message: render each text node the way React does; expressions become
-  // `{name}` placeholders with names disambiguated by expression text.
-  const raws: RawInterp[] = [];
-  const tokens: Array<{ text: string } | { expr: true }> = [];
-  for (let i = firstIdx; i <= lastIdx; i++) {
-    const child = children[i];
-    if (child.type === "JSXText") {
-      tokens.push({ text: cleanJsxText(child.value) });
-    } else if (child.type === "JSXExpressionContainer") {
-      const expr = child.expression;
-      if (expr?.type === "JSXEmptyExpression") continue; // comment between words
-      raws.push({ baseName: simpleInterpName(expr)!, exprStart: expr.start, exprEnd: expr.end });
-      tokens.push({ expr: true });
-    }
-  }
-
-  const { names, interpolations } = assignInterpNames(raws, source);
-  let message = "";
-  let k = 0;
-  for (let ti = 0; ti < tokens.length; ti++) {
-    const tok = tokens[ti];
-    if ("text" in tok) {
-      // ICU-escape the literal text; an edge touching a placeholder counts as a
-      // syntax neighbour, so "delete '{name}'" keeps its quotes (BP-5).
-      message += icu
-        ? escapeIcuText(tok.text, { after: ti < tokens.length - 1 && !("text" in tokens[ti + 1]) })
-        : tok.text;
-    } else {
-      message += `{${names[k++]}}`;
-    }
-  }
-
-  return { message, interpolations, start, end };
+  return null;
 }
 
-interface RichTag {
-  name: string; // disambiguated ICU tag placeholder (a, a2, strong, …)
-  openStart: number; // byte range of the opening tag, e.g. `<a href="/x">`
-  openEnd: number;
-  elementName: string; // the real tag name, for the render function's closing tag
+/** Inline line-break elements that may sit inside a sentence (`<br />`). */
+const VOID_INLINE = new Set(["br", "wbr"]);
+
+type RunTok =
+  | { kind: "text"; text: string; content: boolean; translatable: boolean }
+  | { kind: "interp"; baseName: string; expr: any }
+  | { kind: "tag"; node: any; tag: string; voidTag: boolean; inner: RunTok[] }
+  | { kind: "skip" };
+
+/** Classify one `{…}` child: comment, static text, or a liftable value — null bails. */
+function exprTok(child: any): RunTok | null {
+  const expr = child.expression;
+  if (expr?.type === "JSXEmptyExpression") return { kind: "skip" }; // {/* comment */}
+  const literal = staticStringValue(expr);
+  if (literal !== null) {
+    return {
+      kind: "text",
+      text: literal,
+      content: literal.trim().length > 0,
+      translatable: isTranslatableString(literal.trim()),
+    };
+  }
+  const baseName = valueInterpName(expr);
+  return baseName === null ? null : { kind: "interp", baseName, expr };
 }
 
-interface RichRun {
+/**
+ * Classify one direct child of a would-be run. Returns null when the child makes
+ * the run impossible (→ fall back to per-node extraction, no regression):
+ * a non-liftable expression, a fragment/spread, nested markup, a member tag, or —
+ * without rich text — any element at all.
+ */
+function runTok(child: any, allowTags: boolean): RunTok | null {
+  if (child.type === "JSXText") {
+    const text = cleanJsxText(child.value);
+    return {
+      kind: "text",
+      text,
+      content: child.value.trim().length > 0,
+      translatable: isTranslatableString(child.value.trim()),
+    };
+  }
+  if (child.type === "JSXExpressionContainer") return exprTok(child);
+  if (child.type !== "JSXElement" || !allowTags) return null;
+
+  const nameNode = child.openingElement.name;
+  if (nameNode?.type !== "JSXIdentifier" || typeof nameNode.name !== "string") return null;
+  const tag = nameNode.name;
+  if (child.openingElement.selfClosing) {
+    return VOID_INLINE.has(tag) ? { kind: "tag", node: child, tag, voidTag: true, inner: [] } : null;
+  }
+  // A simple inline element: text, static strings and liftable values only.
+  const inner: RunTok[] = [];
+  let hasContent = false;
+  for (const c of child.children ?? []) {
+    const tok = c.type === "JSXText" ? runTok(c, false) : c.type === "JSXExpressionContainer" ? exprTok(c) : null;
+    if (!tok) return null;
+    if ((tok.kind === "text" && tok.text.trim()) || tok.kind === "interp") hasContent = true;
+    inner.push(tok);
+  }
+  if (!hasContent) return null;
+  return { kind: "tag", node: child, tag, voidTag: false, inner };
+}
+
+interface JsxRun {
+  role: "jsx-compound" | "jsx-rich";
   message: string;
   interpolations: NonNullable<Candidate["interpolations"]>;
   richTags: RichTag[];
@@ -830,155 +854,140 @@ interface RichRun {
   end: number;
 }
 
-/**
- * A "simple inline element" for rich text (PR1 scope): a non-self-closing
- * JSXElement with a plain identifier tag (`<a>`, `<strong>`, …) whose children
- * are PLAIN TEXT ONLY — no nested elements, no expressions — and non-empty after
- * cleaning. Returns its tag name and cleaned inner text, or null when it is not
- * simple (self-closing/void, member/namespaced tag, nested markup, an expression
- * child, or empty). Anything that returns null makes the whole rich run bail, so
- * we fall back to today's per-node behaviour with no regression. (Void elements
- * and deeper nesting are explicit follow-ups.)
- */
-function simpleInlineElement(node: any): { tag: string; innerText: string } | null {
-  if (node.type !== "JSXElement") return null;
-  if (node.openingElement.selfClosing) return null;
-  const nameNode = node.openingElement.name;
-  if (nameNode?.type !== "JSXIdentifier" || typeof nameNode.name !== "string") return null;
-  let innerText = "";
-  for (const child of node.children ?? []) {
-    if (child.type === "JSXText") {
-      innerText += cleanJsxText(child.value);
-      continue;
-    }
-    return null; // nested element / expression / spread → not a simple inline element
-  }
-  if (innerText.trim().length === 0) return null;
-  return { tag: nameNode.name, innerText };
+interface RichTag {
+  name: string; // disambiguated ICU tag placeholder (a, a2, strong, …)
+  openStart: number; // byte range of the opening tag, e.g. `<a href="/x">` (whole element if void)
+  openEnd: number;
+  elementName: string; // the real tag name, for the render function's closing tag
+  /** A void element (`<br />`): rendered by `() => <br />`, no chunks. */
+  voidTag?: boolean;
 }
 
 /**
- * If a JSX element/fragment's DIRECT children mix prose with inline markup —
- * real text, simple `{identifier}`/`{member}` interpolations (reused from F5),
- * and one or more SIMPLE INLINE ELEMENTS — assemble them into one ICU message
- * with `<tag>…</tag>` placeholders and return the overwrite span plus the markup
- * tags (for `t.rich`). Returns null (fall back, no regression) when:
- *   - no inline element is present → compound/plain-text territory;
- *   - no translatable direct text is present → a block wrapper; it recurses and
- *     the inner element forms its own run;
- *   - any child is a non-simple expression, a non-simple inline element (void,
- *     nested markup, member tag, expression child), a fragment, or a spread.
+ * If a JSX element/fragment's DIRECT children form ONE sentence — text (incl.
+ * Prettier's `{" "}` and other static strings), liftable values (`{name}`,
+ * `{formatDate(d)}`), and, with rich text, simple inline elements (`<a>…</a>`,
+ * `<strong>{actor}</strong>`) and `<br />` — assemble one ICU message and return
+ * the overwrite span: role `jsx-compound` without markup (`t()`), `jsx-rich`
+ * with it (`t.rich`). Returns null (fall back to per-node extraction) when any
+ * child can't be represented, when the children are plain text only (the
+ * JSXText path handles that), or when no direct text is translatable (a block
+ * wrapper — its inner element forms its own run).
  */
-function jsxRichRun(node: any, source: string): RichRun | null {
+function jsxRun(node: any, source: string, icu: boolean, allowTags: boolean): JsxRun | null {
   const children: any[] = node?.children ?? [];
   if (children.length === 0) return null;
 
-  let translatableTextCount = 0;
-  let inlineElementCount = 0;
-
+  const toks: RunTok[] = [];
   for (const child of children) {
-    const t = child.type;
-    if (t === "JSXText") {
-      if (isTranslatableString(child.value.trim())) translatableTextCount++;
-      continue;
-    }
-    if (t === "JSXExpressionContainer") {
-      const expr = child.expression;
-      if (expr?.type === "JSXEmptyExpression") continue; // {/* comment */}
-      if (simpleInterpName(expr) === null) return null; // complex expr → bail
-      continue;
-    }
-    if (t === "JSXElement") {
-      if (simpleInlineElement(child) === null) return null; // not simple inline → bail
-      inlineElementCount++;
-      continue;
-    }
-    return null; // JSXFragment / JSXSpreadChild / etc. → bail
+    const tok = runTok(child, allowTags);
+    if (!tok) return null;
+    toks.push(tok);
   }
 
-  if (inlineElementCount === 0) return null; // no markup → not rich
-  if (translatableTextCount === 0) return null; // just tags/placeholders → leave alone
-
-  const isContent = (child: any): boolean => {
-    if (child.type === "JSXText") return child.value.trim().length > 0;
-    if (child.type === "JSXExpressionContainer")
-      return child.expression?.type !== "JSXEmptyExpression";
-    return child.type === "JSXElement";
-  };
-  const firstIdx = children.findIndex(isContent);
+  const isContent = (t: RunTok) => (t.kind === "text" ? t.content : t.kind !== "skip");
+  const firstIdx = toks.findIndex(isContent);
   let lastIdx = -1;
-  for (let i = children.length - 1; i >= 0; i--) {
-    if (isContent(children[i])) {
+  for (let i = toks.length - 1; i >= 0; i--) {
+    if (isContent(toks[i])) {
       lastIdx = i;
       break;
     }
   }
-  if (firstIdx < 0 || lastIdx < firstIdx) return null;
+  if (firstIdx < 0) return null;
 
-  // Span: trim only the OUTER whitespace of edge text nodes, like the compound
-  // path; an element child's content edges are its own node.start / node.end.
+  let interpCount = 0;
+  let tagCount = 0;
+  let literalTexts = 0;
+  let contentCount = 0;
+  let translatable = 0;
+  for (let i = firstIdx; i <= lastIdx; i++) {
+    const t = toks[i];
+    if (isContent(t)) contentCount++;
+    if (t.kind === "interp") interpCount++;
+    else if (t.kind === "tag") tagCount++;
+    else if (t.kind === "text") {
+      if (t.translatable) translatable++;
+      if (children[i].type === "JSXExpressionContainer") literalTexts++;
+    }
+  }
+  if (translatable === 0) return null; // only placeholders / tags / punctuation
+  // Plain text only: a lone text node is the JSXText path's; text joined by
+  // static strings (`agree{" "}to our terms`) is one message.
+  if (interpCount === 0 && tagCount === 0 && (literalTexts === 0 || contentCount < 2)) return null;
+
   const firstChild = children[firstIdx];
   const lastChild = children[lastIdx];
   const start =
-    firstChild.type === "JSXText"
-      ? firstChild.start + jsxTextEdges(firstChild, source).leading
-      : firstChild.start;
+    firstChild.type === "JSXText" ? firstChild.start + jsxTextEdges(firstChild, source).leading : firstChild.start;
   const end =
-    lastChild.type === "JSXText"
-      ? lastChild.end - jsxTextEdges(lastChild, source).trailing
-      : lastChild.end;
+    lastChild.type === "JSXText" ? lastChild.end - jsxTextEdges(lastChild, source).trailing : lastChild.end;
 
-  // Pass 1: name the interpolations (identical expr text shares one name).
+  // Name every value (direct and inside tags) in document order; identical
+  // expression text shares one name.
   const raws: RawInterp[] = [];
-  for (let i = firstIdx; i <= lastIdx; i++) {
-    const child = children[i];
-    if (
-      child.type === "JSXExpressionContainer" &&
-      child.expression?.type !== "JSXEmptyExpression"
-    ) {
-      raws.push({
-        baseName: simpleInterpName(child.expression)!,
-        exprStart: child.expression.start,
-        exprEnd: child.expression.end,
-      });
+  const collect = (list: RunTok[]) => {
+    for (const t of list) {
+      if (t.kind === "interp") raws.push({ baseName: t.baseName, exprStart: t.expr.start, exprEnd: t.expr.end });
+      else if (t.kind === "tag") collect(t.inner);
     }
-  }
-  const { names: interpNames, interpolations } = assignInterpNames(raws, source);
+  };
+  collect(toks.slice(firstIdx, lastIdx + 1));
+  const { names, interpolations } = assignInterpNames(raws, source);
+  let nameK = 0;
 
-  // Pass 2: build the message. Each inline element gets a UNIQUE tag name that
-  // also avoids the interpolation names — next-intl keys markup tags and value
-  // placeholders in the SAME object, so a shared name would clobber one.
+  // Tag names must also avoid value names: next-intl keys both in ONE object.
   const used = new Set(interpolations.map((i) => i.name));
   const richTags: RichTag[] = [];
-  let message = "";
-  let interpK = 0;
-  for (let i = firstIdx; i <= lastIdx; i++) {
-    const child = children[i];
-    if (child.type === "JSXText") {
-      const isSyntax = (c: any) =>
-        !!c && (c.type === "JSXElement" || (c.type === "JSXExpressionContainer" && c.expression?.type !== "JSXEmptyExpression"));
-      message += escapeIcuText(cleanJsxText(child.value), {
-        after: i < lastIdx && isSyntax(children[i + 1]),
-      });
-    } else if (child.type === "JSXExpressionContainer") {
-      if (child.expression?.type === "JSXEmptyExpression") continue;
-      message += `{${interpNames[interpK++]}}`;
-    } else if (child.type === "JSXElement") {
-      const simple = simpleInlineElement(child)!;
-      let tagName = simple.tag;
-      for (let n = 2; used.has(tagName); n++) tagName = `${simple.tag}${n}`;
+
+  // Render a token list. Adjacent text segments are MERGED before escaping, since
+  // the ICU apostrophe rule depends on the next character of the final message.
+  const render = (list: RunTok[], tailIsSyntax: boolean): string => {
+    let out = "";
+    let pending: string | null = null;
+    const flush = (nextIsSyntax: boolean) => {
+      if (pending === null) return;
+      out += icu ? escapeIcuText(pending, { after: nextIsSyntax }) : pending;
+      pending = null;
+    };
+    for (const t of list) {
+      if (t.kind === "skip") continue;
+      if (t.kind === "text") {
+        pending = (pending ?? "") + t.text;
+        continue;
+      }
+      flush(true);
+      if (t.kind === "interp") {
+        out += `{${names[nameK++]}}`;
+        continue;
+      }
+      let tagName = t.tag;
+      for (let n = 2; used.has(tagName); n++) tagName = `${t.tag}${n}`;
       used.add(tagName);
+      const opening = t.node.openingElement;
       richTags.push({
         name: tagName,
-        openStart: child.openingElement.start,
-        openEnd: child.openingElement.end,
-        elementName: simple.tag,
+        openStart: t.voidTag ? t.node.start : opening.start,
+        openEnd: t.voidTag ? t.node.end : opening.end,
+        elementName: t.tag,
+        ...(t.voidTag ? { voidTag: true } : {}),
       });
-      message += `<${tagName}>${escapeIcuText(simple.innerText, { after: true })}</${tagName}>`;
+      // `<br></br>`: the runtime parser has no self-closing tags.
+      out += `<${tagName}>${render(t.inner, true)}</${tagName}>`;
     }
-  }
+    flush(tailIsSyntax);
+    return out;
+  };
+  const message = render(toks.slice(firstIdx, lastIdx + 1), false);
 
-  return { message, interpolations, richTags, start, end };
+  return {
+    role: tagCount > 0 ? "jsx-rich" : "jsx-compound",
+    message,
+    interpolations,
+    richTags,
+    start,
+    end,
+  };
 }
 
 interface PluralRun {
@@ -1239,23 +1248,14 @@ export function recordCandidates(
     // be translatable), matching the old guard: the leaves it spans belong to the
     // run and must not be recorded separately either way. Compound (no markup)
     // and rich (with markup) are mutually exclusive by the element-child test.
-    const compound = jsxCompoundRun(path.node, source, icu);
-    if (compound) {
-      consumed.push(contentRegion(path.node));
-      record(compound.start, compound.end, "jsx-compound", compound.message, path, {
-        interpolations: compound.interpolations,
-      });
-      return;
-    }
-    if (!richText) return; // i18next has no t.rich → let the markup fall back to per-node
-    const rich = jsxRichRun(path.node, source);
-    if (rich) {
-      consumed.push(contentRegion(path.node));
-      record(rich.start, rich.end, "jsx-rich", rich.message, path, {
-        interpolations: rich.interpolations,
-        richTags: rich.richTags,
-      });
-    }
+    // Rich text (t.rich) is next-intl-only; i18next runs never include markup.
+    const run = jsxRun(path.node, source, icu, richText);
+    if (!run) return;
+    consumed.push(contentRegion(path.node));
+    record(run.start, run.end, run.role, run.message, path, {
+      interpolations: run.interpolations,
+      ...(run.role === "jsx-rich" ? { richTags: run.richTags } : {}),
+    });
   }
 
   traverse(ast, {
@@ -1296,7 +1296,9 @@ export function recordCandidates(
         path.node.start + leading,
         path.node.end - trailing,
         "jsx-text",
-        raw,
+        // What React renders: newlines + indentation collapse to one space, so a
+        // key never depends on indentation (audit BP-8).
+        cleanJsxText(raw),
         path,
       );
     },
