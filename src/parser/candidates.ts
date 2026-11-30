@@ -805,7 +805,7 @@ function jsxCompoundRun(node: any, source: string, icu = true): CompoundRun | nu
       // ICU-escape the literal text; an edge touching a placeholder counts as a
       // syntax neighbour, so "delete '{name}'" keeps its quotes (BP-5).
       message += icu
-        ? escapeIcuText(tok.text, { before: ti > 0 && !("text" in tokens[ti - 1]), after: ti < tokens.length - 1 && !("text" in tokens[ti + 1]) })
+        ? escapeIcuText(tok.text, { after: ti < tokens.length - 1 && !("text" in tokens[ti + 1]) })
         : tok.text;
     } else {
       message += `{${names[k++]}}`;
@@ -958,7 +958,6 @@ function jsxRichRun(node: any, source: string): RichRun | null {
       const isSyntax = (c: any) =>
         !!c && (c.type === "JSXElement" || (c.type === "JSXExpressionContainer" && c.expression?.type !== "JSXEmptyExpression"));
       message += escapeIcuText(cleanJsxText(child.value), {
-        before: i > firstIdx && isSyntax(children[i - 1]),
         after: i < lastIdx && isSyntax(children[i + 1]),
       });
     } else if (child.type === "JSXExpressionContainer") {
@@ -975,7 +974,7 @@ function jsxRichRun(node: any, source: string): RichRun | null {
         openEnd: child.openingElement.end,
         elementName: simple.tag,
       });
-      message += `<${tagName}>${escapeIcuText(simple.innerText, { before: true, after: true })}</${tagName}>`;
+      message += `<${tagName}>${escapeIcuText(simple.innerText, { after: true })}</${tagName}>`;
     }
   }
 
@@ -1029,7 +1028,9 @@ function pluralBranchText(
   countText: string,
 ): { text: string; hasCountInterp: boolean } | null {
   if (branch?.type === "StringLiteral") {
-    return { text: escapeIcuText(branch.value, { extra: "#" }), hasCountInterp: false };
+    // A branch is always followed by its closing `}` → after: true (a trailing
+    // apostrophe, e.g. "users'", would otherwise open a quote) (R4 review).
+    return { text: escapeIcuText(branch.value, { extra: "#", after: true }), hasCountInterp: false };
   }
   if (branch?.type === "TemplateLiteral") {
     const { quasis, expressions } = branch;
@@ -1038,8 +1039,7 @@ function pluralBranchText(
     for (let i = 0; i < quasis.length; i++) {
       text += escapeIcuText(quasis[i].value.cooked ?? quasis[i].value.raw, {
         extra: "#",
-        before: i > 0,
-        after: i < expressions.length,
+        after: true, // followed by the pound `#` or the branch's closing `}`
       });
       if (i < expressions.length) {
         if (source.slice(expressions[i].start, expressions[i].end) !== countText) return null;
@@ -1075,7 +1075,8 @@ function pluralTernary(node: any, source: string): PluralRun | null {
   if (!one || !other) return null;
   if (!one.hasCountInterp && !other.hasCountInterp) return null; // not a plural → fall back
 
-  const countName = operand.expr.type === "Identifier" ? operand.expr.name : "count";
+  // `{$count, plural, …}` is MALFORMED_ARGUMENT — sanitize like other placeholders.
+  const countName = operand.expr.type === "Identifier" ? icuArgName(operand.expr.name) : "count";
   // `=1` (exact-1), NOT the CLDR `one` keyword: `=== 1` means exactly 1 in every
   // locale, whereas `one` also matches 21/31/… in Russian etc., which would show
   // the singular branch for those counts after translation. `=1` is faithful and
@@ -1373,7 +1374,7 @@ export function recordCandidates(
       for (let i = 0; i < quasis.length; i++) {
         const quasi = quasis[i].value.cooked ?? quasis[i].value.raw;
         fullText += icu
-          ? escapeIcuText(quasi, { before: i > 0, after: i < expressions.length })
+          ? escapeIcuText(quasi, { after: i < expressions.length })
           : quasi;
         if (i < expressions.length) fullText += `{${names[i]}}`;
       }

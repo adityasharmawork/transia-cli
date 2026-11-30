@@ -61,3 +61,10 @@ describe("buildTranslationPrompt — ICU quoting (R4)", () => {
     expect(system).toMatch(/’/); // typographic apostrophe for elision before a placeholder
   });
 });
+
+describe("buildTranslationPrompt — ICU rule is next-intl only (R4 review #9)", () => {
+  it("omits the ICU quoting rule for i18next", () => {
+    const { system } = buildTranslationPrompt({ ...base, format: "i18next" });
+    expect(system).not.toMatch(/ICU MessageFormat: text wrapped/);
+  });
+});

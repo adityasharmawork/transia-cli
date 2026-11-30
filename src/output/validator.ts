@@ -37,6 +37,13 @@ export function validateTranslation(
   // SAME parser, so anything accepted here renders — and anything that would
   // throw, drop a value, or break t.rich markup is rejected (audit BT-5).
   const originalAst = format === "next-intl" ? tryParse(original) : null;
+  if (format === "next-intl" && !originalAst) {
+    // The source itself isn't valid ICU (an extraction bug) — the legacy checks
+    // below run, but a translation that throws at runtime is never acceptable.
+    if (!tryParse(translated)) {
+      errors.push(`"${key}": translation is not a valid ICU message`);
+    }
+  }
   if (originalAst) {
     let translatedAst: MessageFormatElement[] | null = null;
     try {
@@ -64,12 +71,20 @@ export function validateTranslation(
         if (extraTags.length > 0) parts.push(`unexpected <${extraTags.join(">, <")}>`);
         errors.push(`"${key}": markup tags changed (${parts.join("; ")})`);
       }
+      // A self-closing tag (<br/>) isn't ICU markup — it renders as literal text.
+      const selfClosing = /<[a-zA-Z][\w-]*\s*\/>/;
+      if (selfClosing.test(translated) && !selfClosing.test(original)) {
+        warnings.push(`"${key}": translation adds a self-closing tag (e.g. <br/>), which next-intl renders as literal text`);
+      }
       // E2-7: a missing CLDR category falls back to \`other\` at runtime — a
       // grammar imperfection for some counts, never a crash. Warn; never drop
       // the string (rejecting left es/de with NO plural translation at all).
       if (targetLocale) {
         for (const [name, cats] of t.plurals) {
-          const missing = requiredCategories(targetLocale).filter((c) => !cats.has(c));
+          // `=1` covers `one` in locales where `one` means exactly 1 (de, es,
+          // en…) — not in fr, where `one` also covers 0 (R4 review).
+          const covered = (c: string) => cats.has(c) || (c === "one" && cats.has("=1") && oneIsExactlyOne(targetLocale));
+          const missing = requiredCategories(targetLocale).filter((c) => !covered(c));
           if (missing.length > 0) {
             warnings.push(
               `"${key}": plural {${name}} has no ${targetLocale} "${missing.join('", "')}" form (falls back to "other")`,
@@ -268,7 +283,7 @@ interface MessageShape {
   args: Map<string, number>;
   /** markup tag names, with multiplicity (order-independent). */
   tags: string[];
-  /** plural argument name -> the CLDR keyword categories present. */
+  /** plural argument name -> the selectors present (CLDR keywords and `=N`). */
   plurals: Map<string, Set<string>>;
 }
 
@@ -280,14 +295,16 @@ function shapeOf(els: MessageFormatElement[], shape: MessageShape = { args: new 
       case TYPE.number:
       case TYPE.date:
       case TYPE.time:
-        shape.args.set(el.value, el.type);
+        // First (outermost) sight wins: `{count}` nested inside a plural branch
+        // must not overwrite the plural's type (R4 review).
+        if (!shape.args.has(el.value)) shape.args.set(el.value, el.type);
         break;
       case TYPE.select:
       case TYPE.plural: {
-        shape.args.set(el.value, el.type);
+        if (!shape.args.has(el.value)) shape.args.set(el.value, el.type);
         if (el.type === TYPE.plural) {
           const cats = shape.plurals.get(el.value) ?? new Set<string>();
-          for (const sel of Object.keys(el.options)) if (CLDR_CATEGORIES.has(sel)) cats.add(sel);
+          for (const sel of Object.keys(el.options)) cats.add(sel);
           shape.plurals.set(el.value, cats);
         }
         for (const opt of Object.values(el.options)) shapeOf(opt.value, shape);
@@ -309,5 +326,17 @@ function requiredCategories(locale: string): readonly string[] {
     return new Intl.PluralRules(locale).resolvedOptions().pluralCategories;
   } catch {
     return []; // unknown locale → skip the category check rather than throw
+  }
+}
+
+/** True if the locale's `one` category means exactly 1 among whole numbers 0–1000. */
+function oneIsExactlyOne(locale: string): boolean {
+  try {
+    const pr = new Intl.PluralRules(locale);
+    if (pr.select(1) !== "one") return false;
+    for (let n = 0; n <= 1000; n++) if (n !== 1 && pr.select(n) === "one") return false;
+    return true;
+  } catch {
+    return false;
   }
 }

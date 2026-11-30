@@ -9,39 +9,52 @@
  *
  * `escapeIcuText` escapes one LITERAL text segment so it renders verbatim:
  * runs of syntax characters become one quoted run (`'{}'`, never `'{''}'`, which
- * would render `{'}`), and an apostrophe is doubled only where it could open or
- * close a quote — next to a syntax character, next to another apostrophe, or at
- * a segment edge that touches a placeholder / tag (`ctx.before` / `ctx.after`).
- * Ordinary apostrophes stay as they are, so the keys of existing strings don't
- * change. Verified against @formatjs/icu-messageformat-parser in tests.
+ * would render `{'}`) that also absorbs adjacent apostrophes; an apostrophe is
+ * doubled only when the NEXT character of the final message would make it open a
+ * quote — a trigger in the text, or the syntax that follows the segment
+ * (`ctx.after`). The parser only looks forward, so what PRECEDES an apostrophe
+ * never matters: "{name}'s" stays as-is. Ordinary apostrophes stay as they are,
+ * so existing keys don't change. Fuzz-verified against
+ * @formatjs/icu-messageformat-parser in tests.
  */
 export interface IcuEscapeContext {
-  /** The segment is immediately preceded by a placeholder / tag (`}` or `>`). */
-  before?: boolean;
-  /** The segment is immediately followed by a placeholder / tag (`{` or `<`). */
+  /**
+   * Something follows this segment in the final message — a placeholder, a tag,
+   * a plural branch's closing `}`, the pound `#`. An apostrophe at the segment's
+   * END then needs doubling, since the character after it is syntax.
+   */
   after?: boolean;
   /** Extra syntax characters for this context — `#` inside a plural sub-message. */
   extra?: string;
 }
 
+/**
+ * After an apostrophe, these characters make it OPEN a quote (the parser looks
+ * only FORWARD), so such an apostrophe must be doubled to stay literal. Includes
+ * `>` and `|` (verified with the runtime parser) and `'` itself.
+ */
+const QUOTE_TRIGGERS = "{}<>|#'";
+
 export function escapeIcuText(s: string, ctx: IcuEscapeContext = {}): string {
   const specials = "{}<" + (ctx.extra ?? "");
-  const isSpecial = (c: string | undefined) => c !== undefined && specials.includes(c);
+  const isSpecial = (c: string) => specials.includes(c);
   let out = "";
   for (let i = 0; i < s.length; ) {
     const c = s[i];
     if (isSpecial(c)) {
-      let j = i;
-      while (j < s.length && isSpecial(s[j])) j++;
-      out += `'${s.slice(i, j)}'`;
-      i = j;
+      // One quoted run that also ABSORBS adjacent apostrophes (doubled inside the
+      // quote), so a closing quote can never re-pair with a following apostrophe.
+      out += "'";
+      while (i < s.length && (isSpecial(s[i]) || s[i] === "'")) {
+        out += s[i] === "'" ? "''" : s[i];
+        i++;
+      }
+      out += "'";
       continue;
     }
     if (c === "'") {
-      const prev = i === 0 ? (ctx.before ? "{" : undefined) : s[i - 1];
       const next = i === s.length - 1 ? (ctx.after ? "{" : undefined) : s[i + 1];
-      const risky = isSpecial(prev) || isSpecial(next) || next === "'" || prev === "'";
-      out += risky ? "''" : "'";
+      out += next !== undefined && QUOTE_TRIGGERS.includes(next) ? "''" : "'";
       i++;
       continue;
     }

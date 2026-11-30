@@ -48,7 +48,7 @@ describe("escapeIcuText — round-trips through the real ICU parser", () => {
 
   it("treats a neighbouring placeholder/tag as a quote-able boundary", () => {
     // "Delete '" + {name} + "'?" — the apostrophes touch the placeholder braces.
-    const msg = escapeIcuText("Delete '", { after: true }) + "{name}" + escapeIcuText("'?", { before: true });
+    const msg = escapeIcuText("Delete '", { after: true }) + "{name}" + escapeIcuText("'?");
     expect(renders(msg)).toBe("Delete '{name}'?");
   });
 });
@@ -99,5 +99,58 @@ describe("extracted next-intl messages parse and render the source text", () => 
       icu: false,
     }).strings.map((s) => s.original);
     expect(out).toEqual(["Use {curly} braces"]);
+  });
+});
+
+describe("R4 review — fuzzed against the real parser in every context", () => {
+  // Deterministic PRNG so failures reproduce.
+  let seed = 1234567;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+  const ALPHA = "a '{}<>#| ";
+  const gen = () => Array.from({ length: Math.floor(rnd() * 9) }, () => ALPHA[Math.floor(rnd() * ALPHA.length)]).join("");
+  const literalOf = (els: any[]): string =>
+    els.map((e) => (e.type === TYPE.literal ? e.value : e.type === TYPE.pound ? "#" : `[${e.type}]`)).join("");
+
+  it("top level, next to a placeholder, inside a tag, and in a plural branch", () => {
+    for (let n = 0; n < 4000; n++) {
+      const a = gen();
+      const b = gen();
+      expect(renders(escapeIcuText(a)), JSON.stringify(a)).toBe(a);
+      expect(renders(escapeIcuText(a, { after: true }) + "{x}" + escapeIcuText(b)), JSON.stringify([a, b])).toBe(`${a}{x}${b}`);
+      expect(renders(`<b>${escapeIcuText(a, { after: true })}</b>`), JSON.stringify(a)).toBe(`<b>${a}</b>`);
+      const plural = parse(`{n, plural, other {${escapeIcuText(a, { extra: "#", after: true })}}}`) as any;
+      expect(literalOf(plural[0].options.other.value), JSON.stringify(a)).toBe(a);
+    }
+  });
+});
+
+describe("R4 review — extraction regressions", () => {
+  const ext = (jsx: string, props = "n, name, $count") =>
+    extractStringsFromSource(`export function C({ ${props} }: any) { return (<div>${jsx}</div>); }`, "C.tsx", [], {
+      richText: true,
+      plural: true,
+    }).strings.map((s) => s.original);
+
+  it("#1 a plural branch ending in an apostrophe parses", () => {
+    for (const jsx of [
+      "<p>{n === 1 ? \"1 file in 'Downloads'\" : `${n} files`}</p>",
+      "<p>{n === 1 ? \"Only one user's\" : `All ${n} users'`}</p>",
+    ]) {
+      const [msg] = ext(jsx);
+      expect(() => parse(msg), msg).not.toThrow();
+    }
+  });
+
+  it("#4 an apostrophe before > stays literal", () => {
+    expect(ext(`<input placeholder="Type '>' to filter" />`).map(renders)).toEqual(["Type '>' to filter"]);
+  });
+
+  it("#6 {name}'s keeps its plain form (no hash churn)", () => {
+    expect(ext(`<p>See {name}'s settings now</p>`)).toEqual(["See {name}'s settings now"]);
+  });
+
+  it("#7 a $-prefixed plural count gets a valid argument name", () => {
+    const [msg] = ext("<p>{$count === 1 ? \"1 item\" : `${$count} items`}</p>");
+    expect(() => parse(msg), msg).not.toThrow();
   });
 });

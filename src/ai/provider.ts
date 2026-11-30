@@ -12,6 +12,8 @@ export interface TranslationRequest {
   doNotTranslate?: string[];
   /** Tone/register for the translation. */
   formality?: "formal" | "informal" | "neutral";
+  /** Catalog format — next-intl messages are ICU (affects the quoting rule). */
+  format?: "next-intl" | "i18next";
 }
 
 /** Build the system/user prompt for a request, forwarding all translation controls. */
@@ -26,6 +28,7 @@ export function buildPromptForRequest(request: TranslationRequest): {
     glossary: request.glossary,
     doNotTranslate: request.doNotTranslate,
     formality: request.formality,
+    format: request.format,
   });
 }
 

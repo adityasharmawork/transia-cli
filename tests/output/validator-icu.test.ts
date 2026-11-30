@@ -68,3 +68,23 @@ describe("i18next is not ICU", () => {
     expect(v("Edit {item}", "Modifier l'{item}", "fr", "i18next").valid).toBe(true);
   });
 });
+
+describe("R4 review — validator", () => {
+  it("#2 a translation that doesn't parse is rejected even if the original doesn't parse", () => {
+    const broken = "{count, plural, =1 {1 file in 'Downloads'} other {# files}}";
+    expect(v(broken, "{count, plural, =1 {1 Datei in 'Downloads'} other {# Dateien}}", "de").valid).toBe(false);
+  });
+  it("#3 {count} inside a plural branch is fine; a top-level type change is not", () => {
+    const original = "{count, plural, =1 {1 item} other {# items}}";
+    expect(v(original, "{count, plural, =1 {1 Artikel} other {{count} Artikel}}", "de").valid).toBe(true);
+    expect(v("Hello {name}", "{name, select, other {Hallo {name}}}", "de").valid).toBe(false);
+  });
+  it("#8 =1 covers `one` where one means exactly 1 (de), not where it doesn't (fr)", () => {
+    const original = "{count, plural, =1 {1 file} other {# files}}";
+    expect(v(original, "{count, plural, =1 {1 Datei} other {# Dateien}}", "de").warnings).toEqual([]);
+    expect(v(original, "{count, plural, =1 {1 fichier} other {# fichiers}}", "fr").warnings.join(" ")).toMatch(/one/);
+  });
+  it("#8 an added <br/> (rendered as literal text) is warned about", () => {
+    expect(v("First line. Second line.", "Première ligne.<br/>Deuxième ligne.", "fr").warnings.join(" ")).toMatch(/br/);
+  });
+});

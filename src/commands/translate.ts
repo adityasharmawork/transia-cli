@@ -277,6 +277,7 @@ export async function translateCommand(
             glossary: config.translation?.glossary?.[locale],
             doNotTranslate: config.translation?.doNotTranslate,
             formality: config.translation?.formality,
+            format: config.output.format,
           };
 
           try {
