@@ -65,10 +65,12 @@ function buildReplacement(c: Candidate, tName: string, source: string): string {
     // all) and wraps the translated chunks: `a: (chunks) => <a href="/x">{chunks}</a>`.
     const parts: string[] = [];
     for (const tag of c.richTags ?? []) {
+      // `<my-button>` → a quoted key (`{ my-button: … }` is a syntax error — A3-5).
+      const prop = /^[A-Za-z_$][\w$]*$/.test(tag.name) ? tag.name : JSON.stringify(tag.name);
       parts.push(
         tag.voidTag
-          ? `${tag.name}: () => ${source.slice(tag.openStart, tag.openEnd)}`
-          : `${tag.name}: (chunks) => ${source.slice(tag.openStart, tag.openEnd)}{chunks}</${tag.elementName}>`,
+          ? `${prop}: () => ${source.slice(tag.openStart, tag.openEnd)}`
+          : `${prop}: (chunks) => ${source.slice(tag.openStart, tag.openEnd)}{chunks}</${tag.elementName}>`,
       );
     }
     parts.push(...interpolationValueParts(c, source));
@@ -151,7 +153,12 @@ export function transformSource(
     const prev = firstSiteByComponent.get(c.componentPath);
     if (prev === undefined || c.start < prev) firstSiteByComponent.set(c.componentPath, c.start);
   }
-  const hookPlan = planHooks(source, componentPaths, opts.format, firstSiteByComponent);
+  const sitesByComponent = new Map<string, number[]>();
+  for (const c of keep) {
+    if (c.componentPath === "") continue;
+    sitesByComponent.set(c.componentPath, [...(sitesByComponent.get(c.componentPath) ?? []), c.start]);
+  }
+  let hookPlan = planHooks(source, componentPaths, opts.format, firstSiteByComponent, sitesByComponent);
 
   // Drop sites whose component could not be safely wired with a hook. A site
   // with no hook host at all (module-level helper / JSX, class component) is
@@ -166,8 +173,16 @@ export function transformSource(
     (c) =>
       c.componentPath !== "" && !hookPlan.skippedComponents.has(c.componentPath) && !inParams(c),
   );
+  // A component whose only sites were parameter defaults (now dropped) must not
+  // get an unused hook — `noUnusedLocals` would fail the gate (audit A3-11).
+  const wired = new Set(keep.map((c) => c.componentPath));
+  const unwired = componentPaths.filter((p) => !wired.has(p) && !hookPlan.skippedComponents.has(p));
+  const firstPlanSkips = hookPlan.skippedComponents;
+  if (unwired.length > 0) {
+    hookPlan = planHooks(source, [...wired], opts.format, firstSiteByComponent, sitesByComponent);
+  }
   const skipped = [
-    ...hookPlan.skippedComponents.keys(),
+    ...firstPlanSkips.keys(),
     ...(hostless ? ["(outside a component)"] : []),
     ...(paramSites ? ["(parameter default value)"] : []),
     ...metaSkipped,

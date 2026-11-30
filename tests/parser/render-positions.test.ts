@@ -168,9 +168,9 @@ describe("review follow-ups (Opus review of the render-positions PR)", () => {
     expect(out).toEqual(expect.arrayContaining(["Hero image", "Search docs"]));
   });
 
-  it("#3 string concatenation that renders is still extracted", () => {
+  it("#3 string concatenation that renders is extracted as ONE message (R10 / A3-1: no dropped spaces)", () => {
     const out = extracted(`<p>{"Page " + n + " of " + n}</p><img alt={"Photo of " + user.name} />`);
-    expect(out).toEqual(expect.arrayContaining(["Page", "of", "Photo of"]));
+    expect(out).toEqual(expect.arrayContaining(["Page {n} of {n}", "Photo of {name}"]));
   });
 
   it("#3 concatenation into a non-copy attribute stays excluded", () => {
