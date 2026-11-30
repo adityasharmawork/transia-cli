@@ -55,6 +55,19 @@ export function buildEdit(
   return s.toString();
 }
 
+/** Does `source` parse strictly (no error recovery)? The bar every write must clear. */
+export function reparses(source: string): boolean {
+  try {
+    parse(source, {
+      sourceType: "module",
+      plugins: ["jsx", "typescript", "decorators-legacy"],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Write a transformed file only if it still parses, backing up the original
  * first so the write is reversible. A transform that would make the file
