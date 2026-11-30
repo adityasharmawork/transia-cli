@@ -781,6 +781,75 @@ function valueInterpName(expr: any): string | null {
   return null;
 }
 
+/**
+ * A choice between messages, written as a ternary chain on ONE selector:
+ *   plural — `n === 0 ? … : n === 1 ? … : …` (integer literals; `!== 1` flips a
+ *            single test) → `{n, plural, =0 {…} =1 {…} other {…}}`
+ *   select — `g === "female" ? … : g === "male" ? … : …` (plain-word string
+ *            literals) → `{g, select, female {…} male {…} other {…}}`
+ * The final else is `other`. Returns null for anything else (mixed selectors or
+ * kinds, duplicate keys, a key ICU can't express, `other` as a literal key).
+ */
+interface Choice {
+  kind: "plural" | "select";
+  selector: any;
+  selectorText: string;
+  cases: Array<{ key: string; branch: any }>;
+}
+
+function parseChoice(node: any, source: string): Choice | null {
+  const cases: Choice["cases"] = [];
+  let kind: Choice["kind"] | null = null;
+  let selector: any = null;
+  let selectorText: string | null = null;
+  let cur = node;
+  while (cur?.type === "ConditionalExpression") {
+    const t = cur.test;
+    if (t?.type !== "BinaryExpression" || (t.operator !== "===" && t.operator !== "!==")) return null;
+    const isLit = (x: any) => x?.type === "NumericLiteral" || x?.type === "StringLiteral";
+    let sel: any;
+    let lit: any;
+    if (valueNameOf(t.left) !== null && isLit(t.right)) [sel, lit] = [t.left, t.right];
+    else if (valueNameOf(t.right) !== null && isLit(t.left)) [sel, lit] = [t.right, t.left];
+    else return null;
+    const k: Choice["kind"] | null =
+      lit.type === "NumericLiteral" && Number.isInteger(lit.value) && lit.value >= 0
+        ? "plural"
+        : lit.type === "StringLiteral" && /^[A-Za-z0-9_-]+$/.test(lit.value) && lit.value !== "other"
+          ? "select"
+          : null;
+    if (!k || (kind && kind !== k)) return null;
+    kind = k;
+    const text = source.slice(sel.start, sel.end);
+    if (selectorText !== null && text !== selectorText) return null;
+    if (selectorText === null) {
+      selector = sel;
+      selectorText = text;
+    }
+    const key = k === "plural" ? `=${lit.value}` : lit.value;
+    if (cases.some((c) => c.key === key)) return null;
+    if (t.operator === "!==") {
+      // Only the simple flipped form: `n !== 1 ? plural : singular`.
+      if (cases.length > 0 || cur.consequent?.type === "ConditionalExpression" || cur.alternate?.type === "ConditionalExpression") {
+        return null;
+      }
+      cases.push({ key, branch: cur.alternate }, { key: "other", branch: cur.consequent });
+      return { kind, selector, selectorText, cases };
+    }
+    cases.push({ key, branch: cur.consequent });
+    cur = cur.alternate;
+  }
+  if (cases.length === 0 || !kind || selectorText === null) return null;
+  cases.push({ key: "other", branch: cur });
+  return { kind, selector, selectorText, cases };
+}
+
+/** The ICU argument name for a choice selector (kept stable with the F7 plural naming). */
+function choiceArgName(choice: Choice): string {
+  if (choice.selector.type === "Identifier") return icuArgName(choice.selector.name);
+  return choice.kind === "plural" ? "count" : icuArgName(valueNameOf(choice.selector) ?? "value");
+}
+
 /** Inline line-break elements that may sit inside a sentence (`<br />`). */
 const VOID_INLINE = new Set(["br", "wbr"]);
 
@@ -788,11 +857,50 @@ type RunTok =
   | { kind: "text"; text: string; content: boolean; translatable: boolean }
   | { kind: "interp"; baseName: string; expr: any }
   | { kind: "tag"; node: any; tag: string; voidTag: boolean; inner: RunTok[] }
+  | { kind: "choice"; choice: Choice; branches: RunTok[][] }
+  | { kind: "pound" }
   | { kind: "skip" };
 
-/** Classify one `{…}` child: comment, static text, or a liftable value — null bails. */
-function exprTok(child: any): RunTok | null {
+/** One choice branch as run tokens: a string, or a template whose values are liftable. */
+function branchToks(branch: any, choice: Choice, source: string): RunTok[] | null {
+  const textTok = (text: string): RunTok => ({
+    kind: "text",
+    text,
+    content: text.trim().length > 0,
+    translatable: isTranslatableString(text.trim()),
+  });
+  if (branch?.type === "StringLiteral") return [textTok(branch.value)];
+  if (branch?.type !== "TemplateLiteral") return null;
+  const out: RunTok[] = [];
+  branch.quasis.forEach((q: any, i: number) => {
+    out.push(textTok(q.value.cooked ?? q.value.raw));
+    const expr = branch.expressions[i];
+    if (!expr) return;
+    if (choice.kind === "plural" && source.slice(expr.start, expr.end) === choice.selectorText) {
+      out.push({ kind: "pound" });
+      return;
+    }
+    const baseName = valueInterpName(expr);
+    out.push(baseName === null ? (null as unknown as RunTok) : { kind: "interp", baseName, expr });
+  });
+  return out.some((t) => t === null) ? null : out;
+}
+
+/** Classify one `{…}` child: comment, static text, a liftable value, or (with ICU
+ *  choices on) a plural/select ternary — null bails. */
+function exprTok(child: any, source = "", choices = false): RunTok | null {
   const expr = child.expression;
+  if (choices && expr?.type === "ConditionalExpression") {
+    const choice = parseChoice(expr, source);
+    if (!choice) return null;
+    const branches: RunTok[][] = [];
+    for (const c of choice.cases) {
+      const toks = branchToks(c.branch, choice, source);
+      if (!toks) return null;
+      branches.push(toks);
+    }
+    return { kind: "choice", choice, branches };
+  }
   if (expr?.type === "JSXEmptyExpression") return { kind: "skip" }; // {/* comment */}
   const literal = staticStringValue(expr);
   if (literal !== null) {
@@ -813,7 +921,7 @@ function exprTok(child: any): RunTok | null {
  * a non-liftable expression, a fragment/spread, nested markup, a member tag, or —
  * without rich text — any element at all.
  */
-function runTok(child: any, allowTags: boolean): RunTok | null {
+function runTok(child: any, allowTags: boolean, source = "", choices = false): RunTok | null {
   if (child.type === "JSXText") {
     const text = cleanJsxText(child.value);
     return {
@@ -823,7 +931,7 @@ function runTok(child: any, allowTags: boolean): RunTok | null {
       translatable: isTranslatableString(child.value.trim()),
     };
   }
-  if (child.type === "JSXExpressionContainer") return exprTok(child);
+  if (child.type === "JSXExpressionContainer") return exprTok(child, source, choices);
   if (child.type !== "JSXElement" || !allowTags) return null;
 
   const nameNode = child.openingElement.name;
@@ -874,13 +982,19 @@ interface RichTag {
  * JSXText path handles that), or when no direct text is translatable (a block
  * wrapper — its inner element forms its own run).
  */
-function jsxRun(node: any, source: string, icu: boolean, allowTags: boolean): JsxRun | null {
+function jsxRun(
+  node: any,
+  source: string,
+  icu: boolean,
+  allowTags: boolean,
+  choices = false,
+): JsxRun | null {
   const children: any[] = node?.children ?? [];
   if (children.length === 0) return null;
 
   const toks: RunTok[] = [];
   for (const child of children) {
-    const tok = runTok(child, allowTags);
+    const tok = runTok(child, allowTags, source, choices);
     if (!tok) return null;
     toks.push(tok);
   }
@@ -895,26 +1009,51 @@ function jsxRun(node: any, source: string, icu: boolean, allowTags: boolean): Js
     }
   }
   if (firstIdx < 0) return null;
+  const body = toks.slice(firstIdx, lastIdx + 1);
 
   let interpCount = 0;
   let tagCount = 0;
   let literalTexts = 0;
   let contentCount = 0;
   let translatable = 0;
+  const choiceToks: Array<Extract<RunTok, { kind: "choice" }>> = [];
   for (let i = firstIdx; i <= lastIdx; i++) {
     const t = toks[i];
     if (isContent(t)) contentCount++;
     if (t.kind === "interp") interpCount++;
     else if (t.kind === "tag") tagCount++;
+    else if (t.kind === "choice") choiceToks.push(t);
     else if (t.kind === "text") {
       if (t.translatable) translatable++;
       if (children[i].type === "JSXExpressionContainer") literalTexts++;
     }
   }
-  if (translatable === 0) return null; // only placeholders / tags / punctuation
-  // Plain text only: a lone text node is the JSXText path's; text joined by
-  // static strings (`agree{" "}to our terms`) is one message.
-  if (interpCount === 0 && tagCount === 0 && (literalTexts === 0 || contentCount < 2)) return null;
+
+  // At most one choice per sentence, without markup (follow-up scope).
+  const choiceTok = choiceToks[0];
+  if (choiceToks.length > 1 || (choiceTok && tagCount > 0)) return null;
+  if (choiceTok) {
+    // A choice standing alone is the ConditionalExpression visitor's (F7 plural);
+    // here it must share the sentence with text.
+    if (contentCount < 2) return null;
+    const branchText = choiceTok.branches.some((b) => b.some((t) => t.kind === "text" && t.translatable));
+    if (translatable === 0 && !branchText) return null;
+    if (choiceTok.choice.kind === "plural") {
+      // Evidence the selector is a COUNT: it's rendered — beside the ternary
+      // (`{count} {count === 1 ? …}`) or as `${n}` in a branch. Otherwise
+      // `rank === 1 ? "first" : "runner-up"` would be mistaken for a plural.
+      const sel = choiceTok.choice.selectorText;
+      const shown =
+        body.some((t) => t.kind === "interp" && source.slice(t.expr.start, t.expr.end) === sel) ||
+        choiceTok.branches.some((b) => b.some((t) => t.kind === "pound"));
+      if (!shown) return null;
+    }
+  } else {
+    if (translatable === 0) return null; // only placeholders / tags / punctuation
+    // Plain text only: a lone text node is the JSXText path's; text joined by
+    // static strings (`agree{" "}to our terms`) is one message.
+    if (interpCount === 0 && tagCount === 0 && (literalTexts === 0 || contentCount < 2)) return null;
+  }
 
   const firstChild = children[firstIdx];
   const lastChild = children[lastIdx];
@@ -923,18 +1062,24 @@ function jsxRun(node: any, source: string, icu: boolean, allowTags: boolean): Js
   const end =
     lastChild.type === "JSXText" ? lastChild.end - jsxTextEdges(lastChild, source).trailing : lastChild.end;
 
-  // Name every value (direct and inside tags) in document order; identical
-  // expression text shares one name.
+  // Name every value in document order (the choice selector first, so a sibling
+  // `{count}` shares its name); identical expression text shares one name.
   const raws: RawInterp[] = [];
+  if (choiceTok) {
+    const sel = choiceTok.choice.selector;
+    raws.push({ baseName: choiceArgName(choiceTok.choice), exprStart: sel.start, exprEnd: sel.end });
+  }
   const collect = (list: RunTok[]) => {
     for (const t of list) {
       if (t.kind === "interp") raws.push({ baseName: t.baseName, exprStart: t.expr.start, exprEnd: t.expr.end });
       else if (t.kind === "tag") collect(t.inner);
+      else if (t.kind === "choice") t.branches.forEach(collect);
     }
   };
-  collect(toks.slice(firstIdx, lastIdx + 1));
+  collect(body);
   const { names, interpolations } = assignInterpNames(raws, source);
-  let nameK = 0;
+  const nameOf = new Map<string, string>();
+  raws.forEach((r, i) => nameOf.set(source.slice(r.exprStart, r.exprEnd), names[i]));
 
   // Tag names must also avoid value names: next-intl keys both in ONE object.
   const used = new Set(interpolations.map((i) => i.name));
@@ -942,12 +1087,14 @@ function jsxRun(node: any, source: string, icu: boolean, allowTags: boolean): Js
 
   // Render a token list. Adjacent text segments are MERGED before escaping, since
   // the ICU apostrophe rule depends on the next character of the final message.
-  const render = (list: RunTok[], tailIsSyntax: boolean): string => {
+  // Inside a plural, `#` is syntax too, and the count itself renders as `#`.
+  const render = (list: RunTok[], tailIsSyntax: boolean, pluralSel?: string): string => {
+    const extra = pluralSel !== undefined ? "#" : undefined;
     let out = "";
     let pending: string | null = null;
     const flush = (nextIsSyntax: boolean) => {
       if (pending === null) return;
-      out += icu ? escapeIcuText(pending, { after: nextIsSyntax }) : pending;
+      out += icu ? escapeIcuText(pending, { after: nextIsSyntax, extra }) : pending;
       pending = null;
     };
     for (const t of list) {
@@ -957,28 +1104,47 @@ function jsxRun(node: any, source: string, icu: boolean, allowTags: boolean): Js
         continue;
       }
       flush(true);
-      if (t.kind === "interp") {
-        out += `{${names[nameK++]}}`;
-        continue;
+      if (t.kind === "pound") {
+        out += "#";
+      } else if (t.kind === "interp") {
+        const text = source.slice(t.expr.start, t.expr.end);
+        out += pluralSel !== undefined && text === pluralSel ? "#" : `{${nameOf.get(text)}}`;
+      } else if (t.kind === "tag") {
+        let tagName = t.tag;
+        for (let n = 2; used.has(tagName); n++) tagName = `${t.tag}${n}`;
+        used.add(tagName);
+        const opening = t.node.openingElement;
+        richTags.push({
+          name: tagName,
+          openStart: t.voidTag ? t.node.start : opening.start,
+          openEnd: t.voidTag ? t.node.end : opening.end,
+          elementName: t.tag,
+          ...(t.voidTag ? { voidTag: true } : {}),
+        });
+        // `<br></br>`: the runtime parser has no self-closing tags.
+        out += `<${tagName}>${render(t.inner, true, pluralSel)}</${tagName}>`;
       }
-      let tagName = t.tag;
-      for (let n = 2; used.has(tagName); n++) tagName = `${t.tag}${n}`;
-      used.add(tagName);
-      const opening = t.node.openingElement;
-      richTags.push({
-        name: tagName,
-        openStart: t.voidTag ? t.node.start : opening.start,
-        openEnd: t.voidTag ? t.node.end : opening.end,
-        elementName: t.tag,
-        ...(t.voidTag ? { voidTag: true } : {}),
-      });
-      // `<br></br>`: the runtime parser has no self-closing tags.
-      out += `<${tagName}>${render(t.inner, true)}</${tagName}>`;
     }
     flush(tailIsSyntax);
     return out;
   };
-  const message = render(toks.slice(firstIdx, lastIdx + 1), false);
+
+  let message: string;
+  if (choiceTok) {
+    // The WHOLE sentence goes in every branch, so a translator can reorder it.
+    const { choice, branches } = choiceTok;
+    const at = body.indexOf(choiceTok);
+    const before = body.slice(0, at);
+    const after = body.slice(at + 1);
+    const argName = nameOf.get(choice.selectorText)!;
+    const pluralSel = choice.kind === "plural" ? choice.selectorText : undefined;
+    const arms = choice.cases.map(
+      (c, i) => `${c.key} {${render([...before, ...branches[i], ...after], true, pluralSel)}}`,
+    );
+    message = `{${argName}, ${choice.kind}, ${arms.join(" ")}}`;
+  } else {
+    message = render(body, false);
+  }
 
   return {
     role: tagCount > 0 ? "jsx-rich" : "jsx-compound",
@@ -997,24 +1163,6 @@ interface PluralRun {
   countEnd: number;
   start: number;
   end: number;
-}
-
-/** The count operand of a `X === 1` / `1 === X` (or `!==`) test, with whether the
- *  test is negated, or null when the test isn't an equality against the literal 1. */
-function pluralCountOperand(test: any): { expr: any; negated: boolean } | null {
-  if (test?.type !== "BinaryExpression") return null;
-  const op = test.operator;
-  // Strict equality ONLY: `count == 1` with a non-number count would feed a bad
-  // value into the ICU plural; narrow to `===`/`!==`.
-  if (op !== "===" && op !== "!==") return null;
-  const negated = op === "!==";
-  const isOne = (n: any) => n?.type === "NumericLiteral" && n.value === 1;
-  const isCount = (n: any) =>
-    n?.type === "Identifier" ||
-    (n?.type === "MemberExpression" && !n.computed && n.property?.type === "Identifier");
-  if (isOne(test.right) && isCount(test.left)) return { expr: test.left, negated };
-  if (isOne(test.left) && isCount(test.right)) return { expr: test.right, negated };
-  return null;
 }
 
 /**
@@ -1072,29 +1220,31 @@ function pluralBranchText(
  */
 function pluralTernary(node: any, source: string): PluralRun | null {
   if (node?.type !== "ConditionalExpression") return null;
-  const operand = pluralCountOperand(node.test);
-  if (!operand) return null;
-  const countText = source.slice(operand.expr.start, operand.expr.end);
+  // Shared with sentence runs: `=== k` chains (=0 / =1 / …) and the flipped `!== 1`.
+  const choice = parseChoice(node, source);
+  if (!choice || choice.kind !== "plural") return null;
 
-  // `=== 1` → consequent is the singular (one); `!== 1` flips it.
-  const oneBranch = operand.negated ? node.alternate : node.consequent;
-  const otherBranch = operand.negated ? node.consequent : node.alternate;
-  const one = pluralBranchText(oneBranch, source, countText);
-  const other = pluralBranchText(otherBranch, source, countText);
-  if (!one || !other) return null;
-  if (!one.hasCountInterp && !other.hasCountInterp) return null; // not a plural → fall back
+  const arms: string[] = [];
+  let showsCount = false;
+  for (const c of choice.cases) {
+    const text = pluralBranchText(c.branch, source, choice.selectorText);
+    if (!text) return null;
+    if (text.hasCountInterp) showsCount = true;
+    arms.push(`${c.key} {${text.text}}`);
+  }
+  if (!showsCount) return null; // `rank === 1 ? "Winner" : "Runner-up"` is not a plural
 
   // `{$count, plural, …}` is MALFORMED_ARGUMENT — sanitize like other placeholders.
-  const countName = operand.expr.type === "Identifier" ? icuArgName(operand.expr.name) : "count";
+  const countName = choiceArgName(choice);
   // `=1` (exact-1), NOT the CLDR `one` keyword: `=== 1` means exactly 1 in every
   // locale, whereas `one` also matches 21/31/… in Russian etc., which would show
   // the singular branch for those counts after translation. `=1` is faithful and
   // takes precedence over keyword categories the translator layers on `other`.
   return {
-    message: `{${countName}, plural, =1 {${one.text}} other {${other.text}}}`,
+    message: `{${countName}, plural, ${arms.join(" ")}}`,
     countName,
-    countStart: operand.expr.start,
-    countEnd: operand.expr.end,
+    countStart: choice.selector.start,
+    countEnd: choice.selector.end,
     start: node.start,
     end: node.end,
   };
@@ -1249,7 +1399,7 @@ export function recordCandidates(
     // run and must not be recorded separately either way. Compound (no markup)
     // and rich (with markup) are mutually exclusive by the element-child test.
     // Rich text (t.rich) is next-intl-only; i18next runs never include markup.
-    const run = jsxRun(path.node, source, icu, richText);
+    const run = jsxRun(path.node, source, icu, richText, plural);
     if (!run) return;
     consumed.push(contentRegion(path.node));
     record(run.start, run.end, run.role, run.message, path, {
