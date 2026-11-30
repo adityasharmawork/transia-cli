@@ -191,11 +191,17 @@ describe("recordCandidates — compound interpolation (F5)", () => {
     expect(c!.sanitized).toBe("Hello {first} {last}");
   });
 
-  it("does NOT form a compound when an expression is not a simple interpolation — falls back", () => {
-    const src = `function A(){ const x=1; return <p>Total {format(x)}</p>; }`;
+  it("does NOT form a compound when an expression may render markup — falls back", () => {
+    const src = `function A(){ const x=1; return <p>Total {render(x)}</p>; }`;
     const cands = recordCandidates(src, "A.tsx");
     expect(cands.find((c) => c.role === "jsx-compound")).toBeUndefined();
     expect(find(cands, "Total")).toBeDefined();
+  });
+
+  it("E2-2: a formatting call is a value placeholder", () => {
+    const src = `function A(){ const x=1; return <p>Total {format(x)}</p>; }`;
+    const c = recordCandidates(src, "A.tsx").find((c) => c.role === "jsx-compound");
+    expect(c?.sanitized).toBe("Total {x}");
   });
 
   it("assembles a multi-line interpolated sentence and leaves surrounding indentation outside the span", () => {
@@ -315,12 +321,17 @@ describe("recordCandidates — rich text with markup (F4)", () => {
     expect(c!.sanitized).toBe("Score {a} is <a2>here</a2>");
   });
 
-  it("BAILS on a void/self-closing element child (falls back, no jsx-rich)", () => {
+  it("E2-2: a <br/> inside a sentence is a void rich tag (one message)", () => {
     const src = `function A(){ return <p>Line one<br/>line two</p>; }`;
+    const rich = recordCandidates(src, "A.tsx").find((x) => x.role === "jsx-rich");
+    expect(rich?.sanitized).toBe("Line one<br></br>line two");
+    expect(rich?.richTags?.[0]).toMatchObject({ name: "br", voidTag: true });
+  });
+
+  it("BAILS on a self-closing COMPONENT inside a sentence (may render anything)", () => {
+    const src = `function A(){ return <p>Click <Icon/> to continue</p>; }`;
     const cands = recordCandidates(src, "A.tsx");
     expect(cands.find((x) => x.role === "jsx-rich")).toBeUndefined();
-    expect(find(cands, "Line one")).toBeDefined();
-    expect(find(cands, "line two")).toBeDefined();
   });
 
   it("BAILS when an inline element has nested elements (deeper nesting)", () => {
@@ -329,8 +340,14 @@ describe("recordCandidates — rich text with markup (F4)", () => {
     expect(cands.find((x) => x.role === "jsx-rich")).toBeUndefined();
   });
 
-  it("BAILS when an inline element contains an expression", () => {
+  it("E2-2: an inline element wrapping a value stays in the sentence", () => {
     const src = `function A(){ const u='x'; return <p>Hi <a href="/t">{u}</a> there</p>; }`;
+    const rich = recordCandidates(src, "A.tsx").find((x) => x.role === "jsx-rich");
+    expect(rich?.sanitized).toBe("Hi <a>{u}</a> there");
+  });
+
+  it("BAILS when an inline element contains an expression that may render markup", () => {
+    const src = `function A(){ return <p>Hi <a href="/t">{render()}</a> there</p>; }`;
     const cands = recordCandidates(src, "A.tsx");
     expect(cands.find((x) => x.role === "jsx-rich")).toBeUndefined();
   });

@@ -123,7 +123,9 @@ transia status
 
 ### What gets translated
 
-- **Text between tags** — `<p>Welcome back</p>`, including joined sentences with `{name}` placeholders and inline markup.
+- **Text between tags** — `<p>Welcome back</p>`. A sentence stays one message even when Prettier wraps it with `{" "}`, or it contains `{name}` placeholders, formatted values (`{formatDate(d)}`, `{d.toLocaleDateString()}`), inline markup (`<a>`, `<strong>{actor}</strong>`) or a `<br />` (next-intl: applied with `t.rich`).
+- **Plurals and choices inside a sentence** (next-intl) — `{count} {count === 1 ? "file" : "files"} uploaded`, `=0`/`=1`/other ternary chains, and `{gender === "female" ? "She" : "They"} will be notified` become one ICU `plural` / `select` message with the whole sentence in every branch, so translators can reorder it.
+- **Page metadata** (Next.js, next-intl) — `title` and `description` (and their `openGraph` / `twitter` variants) in a page or layout's `export const metadata`; `apply` turns it into `generateMetadata()`.
 - **Strings that render** inside `{…}` — `{ok ? "Saved" : "Not saved"}`, `{user.name ?? "Guest"}`, `` {`Hi ${name}`} ``.
 - **Copy attributes only** (an allow-list, the same approach as other i18n compilers): `alt`, `title`, `placeholder`, `label`, `aria-label` (and the other text `aria-*`), plus common component copy props `description`, `tooltip`, `heading`, `subheading`, `subtitle`, `caption`, `message`, `helperText`, `emptyText`, `summary`, `content` (except on `<meta>`).
 
