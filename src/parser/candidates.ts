@@ -30,7 +30,23 @@ export type CandidateRole =
   // message `{count, plural, one {…} other {…}}`. Carries the count as its single
   // `interpolations` entry; applied as `t("key", { count: <expr> })` (already
   // inside a `{}` container, like `template`). next-intl only. (F7)
-  | "plural";
+  | "plural"
+  // A copy value in a Next.js page/layout `export const metadata = {…}` (page
+  // <title>, meta description). Carries `metadata` (the declaration's spans);
+  // applied by rewriting the export into `generateMetadata`. next-intl only. (E2-9)
+  | "metadata";
+
+/** Byte spans of an `export const metadata = …` declaration (shared by its sites). */
+export interface MetadataDecl {
+  /** The whole `export const metadata…;` statement. */
+  declStart: number;
+  declEnd: number;
+  /** The initializer expression (object, incl. any `satisfies`/`as` wrapper). */
+  initStart: number;
+  initEnd: number;
+  /** Source text of the declarator's type annotation (`Metadata`), if any. */
+  typeText?: string;
+}
 
 /**
  * A single translatable site in a source file, identified by its exact byte
@@ -75,6 +91,8 @@ export interface Candidate {
    * `elementName` is the real tag for the closing tag of the render function.
    */
   richTags?: { name: string; openStart: number; openEnd: number; elementName: string; voidTag?: boolean }[];
+  /** For metadata: the declaration it belongs to. */
+  metadata?: MetadataDecl;
 }
 
 const COMPARISON_OPERATORS = new Set(["==", "===", "!=", "!==", "<", ">", "<=", ">="]);
@@ -1029,9 +1047,10 @@ function jsxRun(
     }
   }
 
-  // At most one choice per sentence, without markup (follow-up scope).
+  // At most one choice per sentence (its branches are strings/templates, so any
+  // markup is in the shared prefix/suffix and repeats in every branch).
   const choiceTok = choiceToks[0];
-  if (choiceToks.length > 1 || (choiceTok && tagCount > 0)) return null;
+  if (choiceToks.length > 1) return null;
   if (choiceTok) {
     // A choice standing alone is the ConditionalExpression visitor's (F7 plural);
     // here it must share the sentence with text.
@@ -1084,6 +1103,9 @@ function jsxRun(
   // Tag names must also avoid value names: next-intl keys both in ONE object.
   const used = new Set(interpolations.map((i) => i.name));
   const richTags: RichTag[] = [];
+  // One name per ELEMENT: a choice renders the shared prefix/suffix once per
+  // branch, and the same <a> must be the same tag (and one render fn) in each.
+  const tagNameOf = new Map<any, string>();
 
   // Render a token list. Adjacent text segments are MERGED before escaping, since
   // the ICU apostrophe rule depends on the next character of the final message.
@@ -1110,17 +1132,21 @@ function jsxRun(
         const text = source.slice(t.expr.start, t.expr.end);
         out += pluralSel !== undefined && text === pluralSel ? "#" : `{${nameOf.get(text)}}`;
       } else if (t.kind === "tag") {
-        let tagName = t.tag;
-        for (let n = 2; used.has(tagName); n++) tagName = `${t.tag}${n}`;
-        used.add(tagName);
-        const opening = t.node.openingElement;
-        richTags.push({
-          name: tagName,
-          openStart: t.voidTag ? t.node.start : opening.start,
-          openEnd: t.voidTag ? t.node.end : opening.end,
-          elementName: t.tag,
-          ...(t.voidTag ? { voidTag: true } : {}),
-        });
+        let tagName = tagNameOf.get(t.node);
+        if (tagName === undefined) {
+          tagName = t.tag;
+          for (let n = 2; used.has(tagName); n++) tagName = `${t.tag}${n}`;
+          used.add(tagName);
+          tagNameOf.set(t.node, tagName);
+          const opening = t.node.openingElement;
+          richTags.push({
+            name: tagName,
+            openStart: t.voidTag ? t.node.start : opening.start,
+            openEnd: t.voidTag ? t.node.end : opening.end,
+            elementName: t.tag,
+            ...(t.voidTag ? { voidTag: true } : {}),
+          });
+        }
         // `<br></br>`: the runtime parser has no self-closing tags.
         out += `<${tagName}>${render(t.inner, true, pluralSel)}</${tagName}>`;
       }
@@ -1274,7 +1300,54 @@ function contentRegion(node: any): [number, number] {
  * in both formats and is never gated here. Defaults to on.
  */
 /** Roles whose message is one raw literal (escaped in record()). */
-const LITERAL_ROLES = new Set<CandidateRole>(["jsx-text", "jsx-attr", "jsx-expr-string", "conditional"]);
+const LITERAL_ROLES = new Set<CandidateRole>(["jsx-text", "jsx-attr", "jsx-expr-string", "conditional", "metadata"]);
+
+/** Next.js App Router files whose `metadata` export Next reads. */
+const NEXT_ROUTE_FILE = /(?:^|[\\/])(?:page|layout)\.(?:tsx|jsx|ts|js)$/;
+
+/** Copy keys of a Next `Metadata` object (and of `openGraph` / `twitter`). */
+const METADATA_COPY_KEYS = new Set(["title", "description"]);
+/** `title: { default, absolute }` are copy; `template` ("%s | Acme") is a format. */
+const METADATA_TITLE_KEYS = new Set(["default", "absolute"]);
+const METADATA_NESTED = new Set(["openGraph", "twitter"]);
+
+const METADATA_CONTEXT =
+  "Page metadata: the browser-tab <title> / meta description shown in search results and link previews";
+
+function propKey(p: any): string | undefined {
+  if (p?.type !== "ObjectProperty" || p.computed) return undefined;
+  if (p.key.type === "Identifier") return p.key.name;
+  if (p.key.type === "StringLiteral") return p.key.value;
+  return undefined;
+}
+
+function unwrapTsExpr(n: any): any {
+  while (n && (n.type === "TSSatisfiesExpression" || n.type === "TSAsExpression" || n.type === "TSNonNullExpression")) {
+    n = n.expression;
+  }
+  return n;
+}
+
+/** The copy string literals of a metadata object, in source order. */
+function metadataCopyLiterals(obj: any): any[] {
+  const out: any[] = [];
+  const visit = (o: any, nested: boolean) => {
+    for (const p of o?.properties ?? []) {
+      const key = propKey(p);
+      if (!key) continue;
+      const v = unwrapTsExpr(p.value);
+      if (METADATA_COPY_KEYS.has(key) && v?.type === "StringLiteral") out.push(v);
+      else if (key === "title" && v?.type === "ObjectExpression") {
+        for (const tp of v.properties) {
+          const tk = propKey(tp);
+          if (tk && METADATA_TITLE_KEYS.has(tk) && tp.value?.type === "StringLiteral") out.push(tp.value);
+        }
+      } else if (!nested && METADATA_NESTED.has(key) && v?.type === "ObjectExpression") visit(v, true);
+    }
+  };
+  visit(obj, false);
+  return out;
+}
 
 export interface RecordOptions {
   /**
@@ -1354,6 +1427,8 @@ export function recordCandidates(
       attrExpressionContainer?: boolean;
       interpolations?: Candidate["interpolations"];
       richTags?: Candidate["richTags"];
+      metadata?: MetadataDecl;
+      autoContext?: string;
     } = {},
   ): void {
     const trimmed = rawValue.trim();
@@ -1375,7 +1450,7 @@ export function recordCandidates(
       attribute: extra.attribute,
       attrExpressionContainer: extra.attrExpressionContainer,
       elementName,
-      autoContext: deriveAutoContext(role, extra.attribute, elementName),
+      autoContext: extra.autoContext ?? deriveAutoContext(role, extra.attribute, elementName),
       insideComparison: detectInsideComparison(path),
       insideCall: enclosingCallName(path),
       sanitized,
@@ -1385,6 +1460,7 @@ export function recordCandidates(
       line,
       interpolations: extra.interpolations,
       richTags: extra.richTags,
+      ...(extra.metadata ? { metadata: extra.metadata } : {}),
     });
   }
 
@@ -1409,6 +1485,32 @@ export function recordCandidates(
   }
 
   traverse(ast, {
+    // E2-9: `export const metadata = {…}` in a Next page/layout (next-intl only —
+    // applying it needs the server-side getTranslations).
+    ExportNamedDeclaration(path: any) {
+      if (!icu || !NEXT_ROUTE_FILE.test(filePath)) return;
+      const decl = path.node.declaration;
+      if (decl?.type !== "VariableDeclaration" || decl.kind !== "const" || decl.declarations.length !== 1) return;
+      const d = decl.declarations[0];
+      if (d.id?.type !== "Identifier" || d.id.name !== "metadata") return;
+      const obj = unwrapTsExpr(d.init);
+      if (obj?.type !== "ObjectExpression") return;
+      const ann = d.id.typeAnnotation?.typeAnnotation;
+      const info: MetadataDecl = {
+        declStart: path.node.start,
+        declEnd: path.node.end,
+        initStart: d.init.start,
+        initEnd: d.init.end,
+        ...(ann ? { typeText: source.slice(ann.start, ann.end) } : {}),
+      };
+      for (const lit of metadataCopyLiterals(obj)) {
+        record(lit.start, lit.end, "metadata", lit.value, { node: lit, parentPath: path }, {
+          metadata: info,
+          autoContext: METADATA_CONTEXT,
+        });
+      }
+    },
+
     JSXElement(path: any) {
       recordRunVisitor(path);
     },

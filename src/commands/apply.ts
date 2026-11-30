@@ -8,7 +8,7 @@ import { loadConfig, loadState } from "../state/manager.js";
 import { generateKey } from "../utils/crypto.js";
 import { recordCandidates, type Candidate } from "../parser/candidates.js";
 import { isLikelyUserFacing } from "../parser/classify.js";
-import { planHooks, planImports, type HookFormat } from "../transform/hooks.js";
+import { planHooks, planImports, planMetadata, type HookFormat, type ImportSpec } from "../transform/hooks.js";
 import {
   applyBackupRoot,
   backupPathFor,
@@ -118,8 +118,24 @@ export function transformSource(
   let keep = candidates.filter(
     (c) => isLikelyUserFacing(c, exclude, include) && opts.knownHashes.has(c.hash),
   );
-  if (keep.length === 0) {
-    return { output: source, wrapped: 0, skippedComponents: [] };
+
+  // E2-9: metadata sites aren't in a component — the whole `export const
+  // metadata` becomes a `generateMetadata` (planned separately).
+  const metaSites = keep.filter((c) => c.role === "metadata" && c.metadata);
+  keep = keep.filter((c) => c.role !== "metadata");
+  const meta =
+    nextIntl && metaSites.length > 0
+      ? planMetadata(
+          source,
+          metaSites[0].metadata!,
+          metaSites.map((c) => ({ start: c.start, end: c.end, key: generateKey(c.sanitized, c.hash) })),
+        )
+      : undefined;
+  const metaWrapped = meta && !meta.skipped ? metaSites.length : 0;
+  const metaSkipped = meta?.skipped ? [meta.skipped] : [];
+
+  if (keep.length === 0 && metaWrapped === 0) {
+    return { output: source, wrapped: 0, skippedComponents: metaSkipped };
   }
 
   const componentPaths = [
@@ -152,28 +168,41 @@ export function transformSource(
     ...hookPlan.skippedComponents.keys(),
     ...(hostless ? ["(outside a component)"] : []),
     ...(paramSites ? ["(parameter default value)"] : []),
+    ...metaSkipped,
   ];
-  if (keep.length === 0) {
+  if (keep.length === 0 && metaWrapped === 0) {
     return { output: source, wrapped: 0, skippedComponents: skipped };
   }
 
-  const edits = keep.map((c) => ({
-    start: c.start,
-    end: c.end,
-    replacement: buildReplacement(
-      c,
-      hookPlan.tNameByComponent.get(c.componentPath) ?? "t",
-      source,
-    ),
-  }));
+  const edits = [
+    ...keep.map((c) => ({
+      start: c.start,
+      end: c.end,
+      replacement: buildReplacement(
+        c,
+        hookPlan.tNameByComponent.get(c.componentPath) ?? "t",
+        source,
+      ),
+    })),
+    ...(metaWrapped > 0 ? meta!.edits : []),
+  ];
 
+  // One import per module+name, whether a component hook or the metadata needs it.
+  const specs: ImportSpec[] = [];
+  for (const spec of [
+    ...(keep.length > 0 ? hookPlan.importSpecs : []),
+    ...(metaWrapped > 0 ? meta!.importSpecs : []),
+  ]) {
+    if (!specs.some((s) => s.module === spec.module && s.name === spec.name && s.local === spec.local)) specs.push(spec);
+  }
   const insertions = [
-    ...hookPlan.insertions,
-    ...planImports(source, hookPlan.importSpecs),
+    ...(keep.length > 0 ? hookPlan.insertions : []),
+    ...(metaWrapped > 0 ? meta!.insertions : []),
+    ...planImports(source, specs),
   ];
 
   const output = buildEdit(source, edits, insertions);
-  return { output, wrapped: keep.length, skippedComponents: skipped };
+  return { output, wrapped: keep.length + metaWrapped, skippedComponents: skipped };
 }
 
 function runTypecheck(projectRoot: string): boolean {

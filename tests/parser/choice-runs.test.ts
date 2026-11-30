@@ -121,3 +121,17 @@ describe("choice runs — escaping fuzzed against the runtime parser", () => {
     expect(built).toBeGreaterThan(400); // the fuzz really exercised choice runs
   });
 });
+
+describe("choice + markup in one sentence", () => {
+  it("the shared tag repeats in every branch with ONE render function", () => {
+    const jsx = `<p>{count} {count === 1 ? "plan" : "plans"} available.<br />See <a href="/faq">the FAQ</a>.</p>`;
+    expect(messages(jsx)).toEqual([
+      "{count, plural, =1 {# plan available.<br></br>See <a>the FAQ</a>.} other {# plans available.<br></br>See <a>the FAQ</a>.}}",
+    ]);
+    const out = applyAll(jsx);
+    expect((out.match(/br: \(\) => <br \/>/g) ?? []).length).toBe(1);
+    expect((out.match(/a: \(chunks\) =>/g) ?? []).length).toBe(1);
+    expect(out).toContain("t.rich(");
+    expect(() => icuParse(messages(jsx)[0])).not.toThrow();
+  });
+});

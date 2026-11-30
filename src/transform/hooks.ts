@@ -393,3 +393,117 @@ export function planImports(source: string, specs: ImportSpec[]): HookInsertion[
   // At end-of-file without a trailing newline, start the import on its own line.
   return [{ pos, text: pos === source.length && pos > 0 && !source.endsWith("\n") ? eol + text : text }];
 }
+
+export interface MetadataSite {
+  start: number;
+  end: number;
+  key: string;
+}
+
+export interface MetadataPlan {
+  edits: Array<{ start: number; end: number; replacement: string }>;
+  insertions: HookInsertion[];
+  importSpecs: ImportSpec[];
+  /** Why the metadata was left alone (reported to the user), if it was. */
+  skipped?: string;
+}
+
+/** Does any node under `node` reference an identifier named `name`? */
+function mentionsIdentifier(node: any, name: string): boolean {
+  if (!node || typeof node !== "object") return false;
+  if (Array.isArray(node)) return node.some((n) => mentionsIdentifier(n, name));
+  if (node.type === "Identifier" && node.name === name) return true;
+  for (const k of Object.keys(node)) {
+    if (k === "loc" || k === "start" || k === "end" || k === "leadingComments" || k === "trailingComments") continue;
+    const v = node[k];
+    if (v && typeof v === "object" && mentionsIdentifier(v, name)) return true;
+  }
+  return false;
+}
+
+/**
+ * E2-9: turn `export const metadata[: Metadata] = {…}` into
+ *   export async function generateMetadata()[: Promise<Metadata>] {
+ *     const t = await getTranslations();
+ *     return {… title: t("key") …};
+ *   }
+ * — Next.js reads either export, and only the function can read the request's
+ * locale. Left alone (and reported) in a client component (`metadata` isn't
+ * allowed there), when `generateMetadata` already exists (Next forbids both), or
+ * when `getTranslations` names something else in the file.
+ */
+export function planMetadata(
+  source: string,
+  decl: { declStart: number; declEnd: number; initStart: number; initEnd: number; typeText?: string },
+  sites: MetadataSite[],
+): MetadataPlan {
+  const empty = (skipped: string): MetadataPlan => ({ edits: [], insertions: [], importSpecs: [], skipped });
+  const ast = parseSource(source);
+  const program: any = ast.program;
+  const eol = detectEol(source);
+
+  if ((program.directives ?? []).some((d: any) => d.value?.value === "use client")) {
+    return empty("(metadata in a client component)");
+  }
+
+  let local: string | undefined;
+  for (const stmt of program.body) {
+    const declared =
+      stmt.type === "ExportNamedDeclaration" ? stmt.declaration : stmt.type === "FunctionDeclaration" || stmt.type === "VariableDeclaration" ? stmt : null;
+    const names: string[] = [];
+    if (declared?.type === "FunctionDeclaration" && declared.id) names.push(declared.id.name);
+    if (declared?.type === "VariableDeclaration") {
+      for (const d of declared.declarations) if (d.id?.type === "Identifier") names.push(d.id.name);
+    }
+    if (stmt.type === "ExportNamedDeclaration") {
+      for (const sp of stmt.specifiers ?? []) {
+        const exported = sp.exported?.name ?? sp.exported?.value;
+        if (exported) names.push(exported);
+      }
+    }
+    if (names.includes("generateMetadata")) return empty("(metadata: generateMetadata already exists)");
+
+    if (stmt.type === "ImportDeclaration" && stmt.source.value === "next-intl/server" && stmt.importKind !== "type") {
+      for (const sp of stmt.specifiers) {
+        const imported = sp.imported?.name ?? sp.imported?.value;
+        if (sp.type === "ImportSpecifier" && sp.importKind !== "type" && imported === "getTranslations") {
+          local = sp.local.name;
+        }
+      }
+    }
+  }
+
+  const importSpecs: ImportSpec[] = [];
+  if (!local) {
+    if (mentionsIdentifier(program, "getTranslations")) return empty("(metadata: `getTranslations` is already used for something else)");
+    local = "getTranslations";
+    importSpecs.push({ module: "next-intl/server", name: "getTranslations" });
+  }
+
+  // `t` unless the metadata object itself refers to something called `t`.
+  const initNode = program.body.find((s: any) => s.start === decl.declStart);
+  const tName = mentionsIdentifier(initNode, "t") ? "tMeta" : "t";
+  const returnType = decl.typeText ? `: Promise<${decl.typeText}>` : "";
+
+  // Re-indent the object one level, since it now sits inside a function body.
+  // (Skipped when it holds a template literal: spaces would change its text.)
+  const insertions: HookInsertion[] = [];
+  const hasTemplate = source.slice(decl.initStart, decl.initEnd).includes("`");
+  for (let i = hasTemplate ? -1 : source.indexOf("\n", decl.initStart); i !== -1 && i < decl.initEnd; i = source.indexOf("\n", i + 1)) {
+    if (source[i + 1] !== "\n" && source[i + 1] !== "\r") insertions.push({ pos: i + 1, text: "  " });
+  }
+
+  return {
+    edits: [
+      {
+        start: decl.declStart,
+        end: decl.initStart,
+        replacement: `export async function generateMetadata()${returnType} {${eol}  const ${tName} = await ${local}();${eol}  return `,
+      },
+      ...sites.map((s) => ({ start: s.start, end: s.end, replacement: `${tName}("${s.key}")` })),
+      { start: decl.initEnd, end: decl.declEnd, replacement: `;${eol}}` },
+    ],
+    insertions,
+    importSpecs,
+  };
+}
