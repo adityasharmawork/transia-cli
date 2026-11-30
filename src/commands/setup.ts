@@ -843,6 +843,20 @@ export function setupNextIntlPrefix(
   return { installed, created, skipped };
 }
 
+/** Set `routing` in transia.config.json, editing only that key of the raw JSON. */
+function persistRouting(projectRoot: string, routing: "cookie" | "prefix"): void {
+  const configPath = resolve(projectRoot, "transia.config.json");
+  try {
+    const raw = JSON.parse(readFileSync(configPath, "utf-8"));
+    raw.routing = routing;
+    writeFileSync(configPath, JSON.stringify(raw, null, 2) + "\n", "utf-8");
+  } catch (error) {
+    logger.warn(
+      `Could not record "routing": "${routing}" in transia.config.json (${error instanceof Error ? error.message : String(error)}) — add it by hand.`,
+    );
+  }
+}
+
 function findRootLayout(projectRoot: string): string | null {
   const candidates = [
     "src/app/layout.tsx",
@@ -1062,6 +1076,9 @@ export async function setupCommand(
     result = usePrefix
       ? setupNextIntlPrefix(projectRoot, config, pm, options)
       : setupNextIntl(projectRoot, config, pm, options);
+    // Persist the mode: later commands (widget, a plain `setup` re-run) must
+    // know the project routes through /es/… — it was never saved (R5b review).
+    if (usePrefix && config.routing !== "prefix") persistRouting(projectRoot, "prefix");
   } else {
     result = setupI18next(projectRoot, config, pm, options);
   }
