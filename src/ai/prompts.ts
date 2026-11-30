@@ -64,6 +64,7 @@ export function buildTranslationPrompt(ctx: PromptContext): {
 Rules:
 - Preserve all placeholders exactly as-is: {name}, {count}, etc.
 - Preserve HTML tags exactly as-is
+- Messages use ICU MessageFormat: text wrapped in straight apostrophes such as '{' or '<' is escaped literal text — keep those quoted segments exactly as they are. Never put a straight apostrophe (') directly before or after a {placeholder} or a <tag>: it would hide the placeholder. For elision before a placeholder (French l’{item}, Italian dell’{name}) use the typographic apostrophe ’ (U+2019) instead
 - For ICU plural messages like {count, plural, =1 {1 item} other {# items}}, keep the {count, plural, ...} wrapper, the # placeholder, and any exact-count case such as =1 {...} (translate its text, leave the selector as-is); then output the plural categories ${ctx.targetLocale}'s CLDR rules require (e.g. Arabic: zero, one, two, few, many, other; Russian/Polish: one, few, many, other; Japanese/Chinese: other only), writing a natural translation inside each category
 ${toneRule}
 - Do NOT translate brand names, technical terms, or proper nouns

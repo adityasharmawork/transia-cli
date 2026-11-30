@@ -1,3 +1,4 @@
+import { parse, TYPE, type MessageFormatElement } from "@formatjs/icu-messageformat-parser";
 import { logger } from "../utils/logger.js";
 
 export interface ValidationResult {
@@ -11,6 +12,8 @@ export function validateTranslation(
   original: string,
   translated: string,
   targetLocale?: string,
+  /** next-intl messages are ICU (validated with the runtime parser); i18next's aren't. */
+  format: "next-intl" | "i18next" = "next-intl",
 ): ValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -30,70 +33,118 @@ export function validateTranslation(
     errors.push(`"${key}": Translation contains event handler attribute`);
   }
 
-  // Placeholder/argument preservation — a mismatch (dropped OR added) is an
-  // ERROR: it silently breaks interpolation in the translated locale. We compare
-  // the MULTISET of TOP-LEVEL argument names, so reordering is allowed and ICU
-  // constructs like `{count, plural, one {# item} other {# items}}` compare on
-  // their argument (`count`), not on the sub-messages a translator must change.
-  const originalArgs = parsePlaceholders(original);
-  const translatedArgs = parsePlaceholders(translated);
-  const missing = multisetDiff(originalArgs.args, translatedArgs.args);
-  const extra = multisetDiff(translatedArgs.args, originalArgs.args);
-  if (missing.length > 0 || extra.length > 0) {
-    const parts: string[] = [];
-    if (missing.length > 0) parts.push(`missing ${missing.join(", ")}`);
-    if (extra.length > 0) parts.push(`unexpected ${extra.join(", ")}`);
-    errors.push(`"${key}": placeholder/argument mismatch (${parts.join("; ")})`);
-  }
-
-  // Misnested or unbalanced braces would corrupt the catalog / interpolation.
-  if (!translatedArgs.balanced) {
-    errors.push(`"${key}": unbalanced or misnested braces in translation`);
-  }
-
-  // ICU plural category coverage: when the ORIGINAL is a plural, the translation
-  // must carry every CLDR cardinal category the target locale requires (Arabic
-  // has 6, Japanese 1). A missing category renders wrong for some counts — the
-  // whole point of F7 — so it's an error, not a warning.
-  if (targetLocale) {
-    const originalCats = pluralCategories(original);
-    if (originalCats) {
-      const translatedCats = pluralCategories(translated);
-      if (!translatedCats) {
-        errors.push(
-          `"${key}": plural message lost its {count, plural, …} structure in translation`,
-        );
-      } else {
-        let required: readonly string[] = [];
-        try {
-          required = new Intl.PluralRules(targetLocale).resolvedOptions().pluralCategories;
-        } catch {
-          required = []; // unknown locale → skip the category check rather than throw
-        }
-        const missingCats = required.filter((c) => !translatedCats.has(c));
-        if (missingCats.length > 0) {
-          errors.push(
-            `"${key}": plural translation missing ${targetLocale} categor${
-              missingCats.length > 1 ? "ies" : "y"
-            }: ${missingCats.join(", ")}`,
-          );
+  // next-intl compiles every message with intl-messageformat: validate with the
+  // SAME parser, so anything accepted here renders — and anything that would
+  // throw, drop a value, or break t.rich markup is rejected (audit BT-5).
+  const originalAst = format === "next-intl" ? tryParse(original) : null;
+  if (originalAst) {
+    let translatedAst: MessageFormatElement[] | null = null;
+    try {
+      translatedAst = parse(translated, { requiresOtherClause: true });
+    } catch (e) {
+      errors.push(`"${key}": translation is not a valid ICU message (${e instanceof Error ? e.message : String(e)})`);
+    }
+    if (translatedAst) {
+      const o = shapeOf(originalAst);
+      const t = shapeOf(translatedAst);
+      const argProblems: string[] = [];
+      for (const [name, type] of o.args) {
+        if (!t.args.has(name)) argProblems.push(`missing {${name}}`);
+        else if (t.args.get(name) !== type) argProblems.push(`{${name}} changed from ${TYPE_NAME[type]} to ${TYPE_NAME[t.args.get(name)!]}`);
+      }
+      for (const name of t.args.keys()) if (!o.args.has(name)) argProblems.push(`unexpected {${name}}`);
+      if (argProblems.length > 0) {
+        errors.push(`"${key}": placeholder/argument mismatch (${argProblems.join("; ")})`);
+      }
+      const missingTags = multisetDiff(o.tags, t.tags);
+      const extraTags = multisetDiff(t.tags, o.tags);
+      if (missingTags.length > 0 || extraTags.length > 0) {
+        const parts: string[] = [];
+        if (missingTags.length > 0) parts.push(`missing <${missingTags.join(">, <")}>`);
+        if (extraTags.length > 0) parts.push(`unexpected <${extraTags.join(">, <")}>`);
+        errors.push(`"${key}": markup tags changed (${parts.join("; ")})`);
+      }
+      // E2-7: a missing CLDR category falls back to \`other\` at runtime — a
+      // grammar imperfection for some counts, never a crash. Warn; never drop
+      // the string (rejecting left es/de with NO plural translation at all).
+      if (targetLocale) {
+        for (const [name, cats] of t.plurals) {
+          const missing = requiredCategories(targetLocale).filter((c) => !cats.has(c));
+          if (missing.length > 0) {
+            warnings.push(
+              `"${key}": plural {${name}} has no ${targetLocale} "${missing.join('", "')}" form (falls back to "other")`,
+            );
+          }
         }
       }
     }
-  }
+  } else {
+    // Placeholder/argument preservation — a mismatch (dropped OR added) is an
+    // ERROR: it silently breaks interpolation in the translated locale. We compare
+    // the MULTISET of TOP-LEVEL argument names, so reordering is allowed and ICU
+    // constructs like `{count, plural, one {# item} other {# items}}` compare on
+    // their argument (`count`), not on the sub-messages a translator must change.
+    const originalArgs = parsePlaceholders(original);
+    const translatedArgs = parsePlaceholders(translated);
+    const missing = multisetDiff(originalArgs.args, translatedArgs.args);
+    const extra = multisetDiff(translatedArgs.args, originalArgs.args);
+    if (missing.length > 0 || extra.length > 0) {
+      const parts: string[] = [];
+      if (missing.length > 0) parts.push(`missing ${missing.join(", ")}`);
+      if (extra.length > 0) parts.push(`unexpected ${extra.join(", ")}`);
+      errors.push(`"${key}": placeholder/argument mismatch (${parts.join("; ")})`);
+    }
 
-  // New HTML tags that weren't in original
-  const originalTags = (original.match(/<[a-zA-Z][^>]*>/g) || []).map(
-    (t) => t.split(/[\s>]/)[0],
-  );
-  const translatedTags = (translated.match(/<[a-zA-Z][^>]*>/g) || []).map(
-    (t) => t.split(/[\s>]/)[0],
-  );
-  const newTags = translatedTags.filter((t) => !originalTags.includes(t));
-  if (newTags.length > 0) {
-    warnings.push(
-      `"${key}": Translation introduced new HTML tags: ${newTags.join(", ")}`,
+    // Misnested or unbalanced braces would corrupt the catalog / interpolation.
+    if (!translatedArgs.balanced) {
+      errors.push(`"${key}": unbalanced or misnested braces in translation`);
+    }
+
+    // ICU plural category coverage: when the ORIGINAL is a plural, the translation
+    // must carry every CLDR cardinal category the target locale requires (Arabic
+    // has 6, Japanese 1). A missing category renders wrong for some counts — the
+    // whole point of F7 — so it's an error, not a warning.
+    if (targetLocale) {
+      const originalCats = pluralCategories(original);
+      if (originalCats) {
+        const translatedCats = pluralCategories(translated);
+        if (!translatedCats) {
+          errors.push(
+            `"${key}": plural message lost its {count, plural, …} structure in translation`,
+          );
+        } else {
+          let required: readonly string[] = [];
+          try {
+            required = new Intl.PluralRules(targetLocale).resolvedOptions().pluralCategories;
+          } catch {
+            required = []; // unknown locale → skip the category check rather than throw
+          }
+          const missingCats = required.filter((c) => !translatedCats.has(c));
+          if (missingCats.length > 0) {
+            warnings.push(
+              `"${key}": plural translation missing ${targetLocale} categor${
+                missingCats.length > 1 ? "ies" : "y"
+              }: ${missingCats.join(", ")}`,
+            );
+          }
+        }
+      }
+    }
+
+    // New HTML tags that weren't in original
+    const originalTags = (original.match(/<[a-zA-Z][^>]*>/g) || []).map(
+      (t) => t.split(/[\s>]/)[0],
     );
+    const translatedTags = (translated.match(/<[a-zA-Z][^>]*>/g) || []).map(
+      (t) => t.split(/[\s>]/)[0],
+    );
+    const newTags = translatedTags.filter((t) => !originalTags.includes(t));
+    if (newTags.length > 0) {
+      warnings.push(
+        `"${key}": Translation introduced new HTML tags: ${newTags.join(", ")}`,
+      );
+    }
+
   }
 
   // Suspiciously long translation
@@ -193,4 +244,70 @@ function multisetDiff(a: string[], b: string[]): string[] {
     else out.push(x);
   }
   return out;
+}
+
+const TYPE_NAME: Record<number, string> = {
+  [TYPE.argument]: "argument",
+  [TYPE.number]: "number",
+  [TYPE.date]: "date",
+  [TYPE.time]: "time",
+  [TYPE.select]: "select",
+  [TYPE.plural]: "plural",
+};
+
+function tryParse(message: string): MessageFormatElement[] | null {
+  try {
+    return parse(message);
+  } catch {
+    return null; // original isn't ICU-valid → fall back to the legacy checks
+  }
+}
+
+interface MessageShape {
+  /** argument name -> element type (argument / number / plural / select …). */
+  args: Map<string, number>;
+  /** markup tag names, with multiplicity (order-independent). */
+  tags: string[];
+  /** plural argument name -> the CLDR keyword categories present. */
+  plurals: Map<string, Set<string>>;
+}
+
+/** Walk a parsed message (incl. plural/select options and tag children). */
+function shapeOf(els: MessageFormatElement[], shape: MessageShape = { args: new Map(), tags: [], plurals: new Map() }): MessageShape {
+  for (const el of els) {
+    switch (el.type) {
+      case TYPE.argument:
+      case TYPE.number:
+      case TYPE.date:
+      case TYPE.time:
+        shape.args.set(el.value, el.type);
+        break;
+      case TYPE.select:
+      case TYPE.plural: {
+        shape.args.set(el.value, el.type);
+        if (el.type === TYPE.plural) {
+          const cats = shape.plurals.get(el.value) ?? new Set<string>();
+          for (const sel of Object.keys(el.options)) if (CLDR_CATEGORIES.has(sel)) cats.add(sel);
+          shape.plurals.set(el.value, cats);
+        }
+        for (const opt of Object.values(el.options)) shapeOf(opt.value, shape);
+        break;
+      }
+      case TYPE.tag:
+        shape.tags.push(el.value);
+        shapeOf(el.children, shape);
+        break;
+      default:
+        break;
+    }
+  }
+  return shape;
+}
+
+function requiredCategories(locale: string): readonly string[] {
+  try {
+    return new Intl.PluralRules(locale).resolvedOptions().pluralCategories;
+  } catch {
+    return []; // unknown locale → skip the category check rather than throw
+  }
 }

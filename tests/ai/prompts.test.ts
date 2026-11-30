@@ -53,3 +53,11 @@ describe("buildTranslationPrompt — glossary, do-not-translate, formality", () 
     expect(system).toMatch(/categor/i); // mentions producing the locale's plural categories
   });
 });
+
+describe("buildTranslationPrompt — ICU quoting (R4)", () => {
+  it("tells the model to keep '{'-quoted segments and never put a straight apostrophe before { or <", () => {
+    const { system } = buildTranslationPrompt(base);
+    expect(system).toMatch(/'\{'/); // keep apostrophe-quoted literal segments as-is
+    expect(system).toMatch(/’/); // typographic apostrophe for elision before a placeholder
+  });
+});

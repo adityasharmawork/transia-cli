@@ -291,6 +291,7 @@ export async function translateCommand(
                   str.original,
                   translated,
                   locale, // enables per-locale ICU plural-category checks
+                  config.output.format, // next-intl → validated with the runtime ICU parser
                 );
                 if (validation.valid) {
                   mergeTranslations(
