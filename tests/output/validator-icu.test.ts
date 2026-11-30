@@ -105,3 +105,13 @@ describe("R7 — markup inside plural/select branches", () => {
     expect(v(original, "{count, plural, =1 {{actor} deployed 1 file.} other {{actor} deployed # files.}}", "de").valid).toBe(false);
   });
 });
+
+describe("R7 review — select keys", () => {
+  const original = "{status, select, active {Running} other {Stopped}}";
+  it("rejects a translated select key (it would silently fall back to other)", () => {
+    expect(v(original, "{status, select, activo {En marcha} other {Detenido}}").valid).toBe(false);
+  });
+  it("accepts translated branch text with the same keys", () => {
+    expect(v(original, "{status, select, active {En marcha} other {Detenido}}").valid).toBe(true);
+  });
+});

@@ -804,7 +804,7 @@ function valueInterpName(expr: any): string | null {
  *   plural — `n === 0 ? … : n === 1 ? … : …` (integer literals; `!== 1` flips a
  *            single test) → `{n, plural, =0 {…} =1 {…} other {…}}`
  *   select — `g === "female" ? … : g === "male" ? … : …` (plain-word string
- *            literals) → `{g, select, female {…} male {…} other {…}}`
+ *            literals: letters, digits, `_` — `-` is ICU syntax) → `{g, select, female {…} male {…} other {…}}`
  * The final else is `other`. Returns null for anything else (mixed selectors or
  * kinds, duplicate keys, a key ICU can't express, `other` as a literal key).
  */
@@ -833,7 +833,7 @@ function parseChoice(node: any, source: string): Choice | null {
     const k: Choice["kind"] | null =
       lit.type === "NumericLiteral" && Number.isInteger(lit.value) && lit.value >= 0
         ? "plural"
-        : lit.type === "StringLiteral" && /^[A-Za-z0-9_-]+$/.test(lit.value) && lit.value !== "other"
+        : lit.type === "StringLiteral" && /^[A-Za-z0-9_]+$/.test(lit.value) && lit.value !== "other"
           ? "select"
           : null;
     if (!k || (kind && kind !== k)) return null;
@@ -1092,6 +1092,13 @@ function jsxRunOf(
     }
   }
 
+  // i18next isn't ICU: a literal `{`/`}` in joined text would read as a placeholder.
+  if (!icu) {
+    const braces = (list: RunTok[]): boolean =>
+      list.some((t) => (t.kind === "text" && /[{}]/.test(t.text)) || (t.kind === "tag" && braces(t.inner)));
+    if (braces(body)) return null;
+  }
+
   // At most one choice per sentence (its branches are strings/templates, so any
   // markup is in the shared prefix/suffix and repeats in every branch).
   const choiceTok = choiceToks[0];
@@ -1111,6 +1118,26 @@ function jsxRunOf(
         body.some((t) => t.kind === "interp" && source.slice(t.expr.start, t.expr.end) === sel) ||
         choiceTok.branches.some((b) => b.some((t) => t.kind === "pound"));
       if (!shown) return null;
+    }
+    // A value used inside ONE branch only runs when that branch is taken
+    // (`kind === "error" ? \`failed: ${state.error.message}\` : …`). Lifting it into
+    // the values object would evaluate it unconditionally — losing TS narrowing,
+    // or crashing on null. Only the selector, or a value also shown outside the
+    // choice, may appear in a branch.
+    const outside = new Set<string>();
+    const gather = (list: RunTok[]) => {
+      for (const t of list) {
+        if (t.kind === "interp") outside.add(source.slice(t.expr.start, t.expr.end));
+        else if (t.kind === "tag") gather(t.inner);
+      }
+    };
+    gather(body.filter((t) => t !== choiceTok));
+    for (const b of choiceTok.branches) {
+      for (const t of b) {
+        if (t.kind !== "interp") continue;
+        const text = source.slice(t.expr.start, t.expr.end);
+        if (text !== choiceTok.choice.selectorText && !outside.has(text)) return null;
+      }
     }
   } else {
     if (translatable === 0) return null; // only placeholders / tags / punctuation
@@ -1382,6 +1409,7 @@ function metadataCopyLiterals(obj: any): any[] {
     for (const p of o?.properties ?? []) {
       const key = propKey(p);
       if (!key) continue;
+      if (isConstAssertion(p.value)) continue; // `t("…") as const` would be TS1355
       const v = unwrapTsExpr(p.value);
       if (METADATA_COPY_KEYS.has(key) && v?.type === "StringLiteral") out.push(v);
       else if (key === "title" && v?.type === "ObjectExpression") {

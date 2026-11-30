@@ -94,3 +94,32 @@ describe("E2-9 — metadata apply → generateMetadata", () => {
     expect((output.match(/next-intl\/server/g) ?? []).length).toBe(1);
   });
 });
+
+describe("R7 review — metadata edge cases", () => {
+  it("#3 no trailing semicolon (semi: false) still rewrites, and the page's JSX is applied", () => {
+    const src = `export const metadata = {\n  title: "Pricing plans"\n}\n\nexport default function Page() {\n  return <h1>Choose your plan</h1>\n}\n`;
+    const { output, wrapped } = applyAll(src);
+    expect(wrapped).toBe(2);
+    expect(output).toContain("export async function generateMetadata() {");
+    expect(() => babelParse(output, { sourceType: "module", plugins: ["jsx", "typescript"] })).not.toThrow();
+  });
+
+  it("a line continuation inside a string doesn't break the rewrite", () => {
+    const src = `export const metadata = {\n  title: "Pricing plans",\n  description: "Simple pricing \\\nfor everyone",\n};\nexport default function Page() { return null; }\n`;
+    const { output } = applyAll(src);
+    expect(output).toContain("generateMetadata");
+    expect(() => babelParse(output, { sourceType: "module", plugins: ["jsx", "typescript"] })).not.toThrow();
+  });
+
+  it("`as const` on a value isn't extracted (t() as const is a type error)", () => {
+    const src = `export const metadata = { title: "Pricing plans" as const, description: "Plans for teams" };\nexport default function P() { return null; }\n`;
+    expect(texts(src).map(([, t]) => t)).toEqual(["Plans for teams"]);
+  });
+
+  it("metadata referenced elsewhere in the file is left alone and reported", () => {
+    const src = `export const metadata = { title: "Pricing plans" };\nexport default function Page() {\n  return <h1>{metadata.title}</h1>;\n}\n`;
+    const { output, skippedComponents } = applyAll(src);
+    expect(output).toContain("export const metadata");
+    expect(skippedComponents.join(" ")).toMatch(/metadata/);
+  });
+});

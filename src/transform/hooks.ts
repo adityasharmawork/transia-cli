@@ -482,16 +482,38 @@ export function planMetadata(
 
   // `t` unless the metadata object itself refers to something called `t`.
   const initNode = program.body.find((s: any) => s.start === decl.declStart);
+  // The `metadata` binding disappears: any other reference to it (`{metadata.title}`,
+  // `export { metadata as m }`) would break the build.
+  if (program.body.some((st: any) => st !== initNode && mentionsIdentifier(st, "metadata"))) {
+    return empty("(metadata: referenced elsewhere in the file)");
+  }
   const tName = mentionsIdentifier(initNode, "t") ? "tMeta" : "t";
   const returnType = decl.typeText ? `: Promise<${decl.typeText}>` : "";
 
   // Re-indent the object one level, since it now sits inside a function body.
-  // (Skipped when it holds a template literal: spaces would change its text.)
+  // Never inside a string or template (a line continuation / multi-line template
+  // would change its text, and a site's span is overwritten).
+  const stringSpans: Array<[number, number]> = [];
+  const collectStrings = (n: any): void => {
+    if (!n || typeof n !== "object") return;
+    if (Array.isArray(n)) return n.forEach(collectStrings);
+    if (n.type === "StringLiteral" || n.type === "TemplateLiteral") stringSpans.push([n.start, n.end]);
+    for (const k of Object.keys(n)) {
+      if (k === "loc" || k === "leadingComments" || k === "trailingComments") continue;
+      if (n[k] && typeof n[k] === "object") collectStrings(n[k]);
+    }
+  };
+  collectStrings(initNode);
   const insertions: HookInsertion[] = [];
-  const hasTemplate = source.slice(decl.initStart, decl.initEnd).includes("`");
-  for (let i = hasTemplate ? -1 : source.indexOf("\n", decl.initStart); i !== -1 && i < decl.initEnd; i = source.indexOf("\n", i + 1)) {
-    if (source[i + 1] !== "\n" && source[i + 1] !== "\r") insertions.push({ pos: i + 1, text: "  " });
+  for (let i = source.indexOf("\n", decl.initStart); i !== -1 && i < decl.initEnd; i = source.indexOf("\n", i + 1)) {
+    const pos = i + 1;
+    if (stringSpans.some(([a, b]) => pos > a && pos < b)) continue;
+    if (source[pos] !== "\n" && source[pos] !== "\r") insertions.push({ pos, text: "  " });
   }
+  // No trailing `;` (semi: false): the closing is an insertion, not an overwrite
+  // of an empty range (MagicString rejects that).
+  const close = `;${eol}}`;
+  if (decl.initEnd === decl.declEnd) insertions.push({ pos: decl.initEnd, text: close });
 
   return {
     edits: [
@@ -501,7 +523,7 @@ export function planMetadata(
         replacement: `export async function generateMetadata()${returnType} {${eol}  const ${tName} = await ${local}();${eol}  return `,
       },
       ...sites.map((s) => ({ start: s.start, end: s.end, replacement: `${tName}("${s.key}")` })),
-      { start: decl.initEnd, end: decl.declEnd, replacement: `;${eol}}` },
+      ...(decl.initEnd < decl.declEnd ? [{ start: decl.initEnd, end: decl.declEnd, replacement: close }] : []),
     ],
     insertions,
     importSpecs,

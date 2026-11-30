@@ -164,3 +164,36 @@ describe("a sentence that shares its element with other blocks", () => {
     expect(out).toEqual(["Click", "to continue"]);
   });
 });
+
+describe("R7 review", () => {
+  it("#1 a value used in only ONE branch is not lifted (it would run unconditionally)", () => {
+    const src = `export function C({ state }: any) {\n  return <p>Upload {state.kind === "error" ? \`failed: \${state.error.message}\` : "succeeded"}.</p>;\n}\n`;
+    const out = recordCandidates(src, "C.tsx").map((c) => c.sanitized);
+    expect(out.some((m) => m.includes("select"))).toBe(false);
+    const hashes = new Set(recordCandidates(src, "C.tsx").map((c) => c.hash));
+    const applied = transformSource(src, "C.tsx", { knownHashes: hashes, format: "next-intl" }).output;
+    // Falls back per branch: the value stays INSIDE the branch that guards it.
+    expect(applied).toMatch(/=== "error" \? t\("[^"]+", \{ message: state\.error\.message \}\) : t\(/);
+  });
+
+  it("#1 …but a branch value that also appears outside the choice is fine", () => {
+    expect(messages(`<p>{user.name}: {gender === "f" ? \`she, \${user.name}\` : "they"} replied</p>`)).toEqual([
+      "{gender, select, f {{name}: she, {name} replied} other {{name}: they replied}}",
+    ]);
+  });
+
+  it("#2 a hyphenated select key falls back (ICU rejects it)", () => {
+    const out = messages(`<p>Status {gender === "in-progress" ? "running" : "idle"} now</p>`);
+    expect(out.some((m) => m.includes("select"))).toBe(false);
+    for (const m of out) expect(() => icuParse(m)).not.toThrow();
+  });
+
+  it("i18next: a static string with braces doesn't join a run (would become a placeholder)", () => {
+    const out = recordCandidates(
+      `export function C({ user }: any) { return <p>Hi {user.name}, see {"{docs}"}</p>; }`,
+      "C.tsx",
+      { richText: false, plural: false, icu: false },
+    ).map((c) => c.sanitized);
+    expect(out).not.toContain("Hi {name}, see {docs}");
+  });
+});
