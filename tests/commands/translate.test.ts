@@ -1,0 +1,160 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, unlinkSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { TranslationRequest } from "../../src/ai/provider";
+
+// R8 (audit BT-6, BT-8, E2-11, BT-2): per-locale truth in reporting and usage,
+// only the work each locale needs, no paying twice for what the committed
+// catalogs already hold, and a non-zero exit when anything was left behind.
+
+const behaviour: { fail?: (req: TranslationRequest) => Error | undefined; drop?: (req: TranslationRequest, key: string, original: string) => boolean } = {};
+const calls: TranslationRequest[] = [];
+vi.mock("../../src/ai/provider", async (orig) => {
+  const actual: any = await orig();
+  return {
+    ...actual,
+    createProvider: () => ({
+      name: "fake",
+      destroy() {},
+      async translate(req: TranslationRequest) {
+        calls.push(req);
+        const err = behaviour.fail?.(req);
+        if (err) throw err;
+        const translations = new Map<string, string>();
+        for (const s of req.strings) {
+          if (behaviour.drop?.(req, s.key, s.original)) continue;
+          translations.set(s.key, `[${req.targetLocale}] ${s.original}`);
+        }
+        return { translations, provider: "fake", model: "m", tokensUsed: 7 * req.strings.length };
+      },
+    }),
+  };
+});
+vi.mock("../../src/utils/keys", () => ({ loadApiKey: () => "test-key", clearKeys: () => {} }));
+vi.mock("../../src/api/client", () => ({ logUsage: vi.fn(async () => {}) }));
+
+import { translateCommand } from "../../src/commands/translate";
+import { logUsage } from "../../src/api/client";
+import { TransiaError, ExitCode } from "../../src/utils/errors";
+
+let root: string;
+let out: string[];
+const SRC = `export function App() {\n  return (<main><h1>Welcome home</h1><p>Plans for every team</p><button>Get started</button></main>);\n}\n`;
+
+beforeEach(() => {
+  calls.length = 0;
+  behaviour.fail = undefined;
+  behaviour.drop = undefined;
+  vi.mocked(logUsage).mockClear();
+  process.exitCode = undefined;
+  root = mkdtempSync(join(tmpdir(), "transia-translate-"));
+  mkdirSync(join(root, "src"));
+  writeFileSync(join(root, "src", "App.tsx"), SRC);
+  writeFileSync(
+    join(root, "transia.config.json"),
+    JSON.stringify({
+      version: 1,
+      sourceLocale: "en",
+      targetLocales: ["es", "de"],
+      provider: { name: "gemini" },
+      include: ["src/**/*.tsx"],
+      output: { format: "next-intl", path: "locales" },
+    }),
+  );
+  out = [];
+  vi.spyOn(console, "log").mockImplementation((...a) => void out.push(a.join(" ")));
+  vi.spyOn(process.stdout, "write").mockImplementation((c: any) => (out.push(String(c)), true));
+  vi.spyOn(process.stderr, "write").mockImplementation((c: any) => (out.push(String(c)), true));
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  process.exitCode = undefined;
+  rmSync(root, { recursive: true, force: true });
+});
+
+describe("translate — per-locale truth (R8)", () => {
+  it("BT-6: usage is reported per locale with that locale's own numbers", async () => {
+    await translateCommand(root, {});
+    const reports = vi.mocked(logUsage).mock.calls.map((c) => c[0]);
+    expect(reports).toEqual([
+      expect.objectContaining({ locale: "es", stringsTranslated: 3, tokensUsed: 21 }),
+      expect.objectContaining({ locale: "de", stringsTranslated: 3, tokensUsed: 21 }),
+    ]);
+  });
+
+  it("BT-8: a locale gets only the strings IT is missing", async () => {
+    await translateCommand(root, {});
+    calls.length = 0;
+    // A new locale is added: only it is translated; es/de aren't re-sent.
+    const cfg = JSON.parse(readFileSync(join(root, "transia.config.json"), "utf8"));
+    cfg.targetLocales = ["es", "de", "fr"];
+    writeFileSync(join(root, "transia.config.json"), JSON.stringify(cfg));
+    await translateCommand(root, {});
+    expect(calls.map((c) => c.targetLocale)).toEqual(["fr"]);
+  });
+
+  it("BT-8: a fresh clone (no state file) reuses the committed catalogs instead of paying again", async () => {
+    await translateCommand(root, {});
+    unlinkSync(join(root, ".transia-state.json")); // state is git-ignored
+    calls.length = 0;
+    await translateCommand(root, {});
+    expect(calls).toHaveLength(0);
+    expect(existsSync(join(root, ".transia-state.json"))).toBe(true);
+  });
+
+  it("E2-11: a locale whose requests all failed is not reported as translated; exit is non-zero", async () => {
+    behaviour.fail = (req) =>
+      req.targetLocale === "de" ? new TransiaError(ExitCode.NETWORK_ERROR, "All 4 attempts failed: HTTP 503") : undefined;
+    await translateCommand(root, {});
+    const text = out.join("\n");
+    expect(text).not.toMatch(/✔ Translated to de/);
+    expect(text).toMatch(/de.*0\/3/);
+    expect(text).toMatch(/503/);
+    expect(process.exitCode).toBe(ExitCode.PARTIAL_ERROR);
+    expect(vi.mocked(logUsage).mock.calls.map((c) => c[0].locale)).toEqual(["es"]);
+  });
+
+  it("BT-2: a string the model keeps leaving out is reported and fails the run", async () => {
+    behaviour.drop = (_req, _key, original) => original === "Get started";
+    await translateCommand(root, {});
+    const text = out.join("\n");
+    expect(text).toMatch(/not returned|left out/i);
+    expect(text).toMatch(/App\.tsx/);
+    expect(process.exitCode).toBe(ExitCode.PARTIAL_ERROR);
+  });
+});
+
+describe("R8a review — command", () => {
+  it("#4 usage carries the project API key (the server discards logs without it)", async () => {
+    process.env.TRANSIA_PROJECT_API_KEY = "trn_proj_test";
+    try {
+      await translateCommand(root, {});
+      expect(vi.mocked(logUsage).mock.calls[0][0]).toMatchObject({ projectApiKey: "trn_proj_test" });
+    } finally {
+      delete process.env.TRANSIA_PROJECT_API_KEY;
+    }
+  });
+
+  it("#5 a catalog value the validator rejects is REPLACED by the paid re-translation", async () => {
+    mkdirSync(join(root, "locales"), { recursive: true });
+    await translateCommand(root, {});
+    const es = JSON.parse(readFileSync(join(root, "locales", "es.json"), "utf8"));
+    const key = Object.keys(es).find((k) => es[k].includes("Welcome home"))!;
+    es[key] = "Bienvenido {roto"; // broken ICU left in the committed catalog
+    writeFileSync(join(root, "locales", "es.json"), JSON.stringify(es));
+    unlinkSync(join(root, ".transia-state.json"));
+    await translateCommand(root, {});
+    const after = JSON.parse(readFileSync(join(root, "locales", "es.json"), "utf8"));
+    expect(after[key]).toBe("[es] Welcome home");
+  });
+
+  it("#9 a complete run after a partial one leaves no stale non-zero exit code", async () => {
+    behaviour.drop = (_r, _k, original) => original === "Get started";
+    await translateCommand(root, {});
+    expect(process.exitCode).toBe(ExitCode.PARTIAL_ERROR);
+    behaviour.drop = undefined;
+    await translateCommand(root, {});
+    expect(process.exitCode ?? 0).toBe(0);
+  });
+});

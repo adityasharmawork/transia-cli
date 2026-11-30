@@ -14,6 +14,8 @@ export function validateTranslation(
   targetLocale?: string,
   /** next-intl messages are ICU (validated with the runtime parser); i18next's aren't. */
   format: "next-intl" | "i18next" = "next-intl",
+  /** quiet: return warnings without printing them (re-checking existing catalog values). */
+  opts: { quiet?: boolean } = {},
 ): ValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -187,8 +189,10 @@ export function validateTranslation(
   }
 
   // Log warnings
-  for (const w of warnings) {
-    logger.warn(w);
+  if (!opts.quiet) {
+    for (const w of warnings) {
+      logger.warn(w);
+    }
   }
 
   return { valid: errors.length === 0, errors, warnings };

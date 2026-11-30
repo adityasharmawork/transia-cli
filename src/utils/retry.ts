@@ -25,9 +25,9 @@ function isRateLimited(status: number): boolean {
   return status === 429;
 }
 
-/** 4xx other than 429 — a client error that retrying cannot fix. */
+/** 4xx other than 408 (request timeout) / 429 — a client error retrying cannot fix. */
 function isNonRetryableClientError(status: number): boolean {
-  return status >= 400 && status < 500 && status !== 429;
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
 
 function parseRetryAfter(headers: Headers): number | null {
@@ -90,6 +90,10 @@ export async function withRetry<T>(
       }
 
       if (isRateLimited(response.status)) {
+        // Remember WHY, so a final give-up names the rate limit (not "Unknown error").
+        const body = await response.text().catch(() => "");
+        lastError = new Error(`HTTP 429 (rate limited): ${redact(body.slice(0, 200))}`);
+        if (attempt === maxRetries) break; // no pointless wait before giving up
         const backoff = jitter(Math.min(baseDelayMs * 2 ** attempt, maxDelayMs));
         // Honour Retry-After, but never wait longer than maxDelayMs — a hostile
         // or buggy header must not stall the CLI for hours.

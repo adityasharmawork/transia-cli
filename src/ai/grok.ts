@@ -3,7 +3,7 @@ import type {
   TranslationRequest,
   TranslationResult,
 } from "./provider.js";
-import { buildPromptForRequest } from "./provider.js";
+import { buildPromptForRequest, parseReply, ResponseFormatError } from "./provider.js";
 import { withRetry } from "../utils/retry.js";
 import { logger } from "../utils/logger.js";
 
@@ -53,35 +53,30 @@ export class GrokProvider implements AIProvider {
       async (response) => {
         const data = await response.json();
         return data as {
-          choices: Array<{ message: { content: string } }>;
+          choices: Array<{ message: { content: string }; finish_reason?: string }>;
           usage?: { total_tokens: number };
         };
       },
     );
 
-    const content = result.choices?.[0]?.message?.content;
-    if (!content) {
-      throw new Error("Grok returned empty response");
+    const choice = result.choices?.[0];
+    const tokensUsed = result.usage?.total_tokens ?? 0;
+    // Cut off at the output-token limit: the JSON is incomplete → split the batch.
+    if (choice?.finish_reason === "length") {
+      throw new ResponseFormatError("Grok reply was truncated (output token limit)", tokensUsed);
     }
-
-    let parsed: Record<string, string>;
-    try {
-      parsed = JSON.parse(content) as Record<string, string>;
-    } catch {
-      throw new Error("Grok returned invalid JSON in translation response");
-    }
-    const translations = new Map<string, string>();
-    for (const [key, value] of Object.entries(parsed)) {
-      if (typeof value === "string") {
-        translations.set(key, value);
-      }
-    }
+    const translations = parseReply(
+      choice?.message?.content,
+      request.strings.map((s) => s.key),
+      tokensUsed,
+      "Grok",
+    );
 
     return {
       translations,
       provider: this.name,
       model: this.model,
-      tokensUsed: result.usage?.total_tokens ?? 0,
+      tokensUsed,
     };
   }
 }

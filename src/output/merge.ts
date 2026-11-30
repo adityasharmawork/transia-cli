@@ -18,6 +18,8 @@ export interface MergeOptions {
    * hand-written key that only looks generated is never pruned.
    */
   isOwnedKey?: (key: string) => boolean;
+  /** Per-locale keys whose existing value is known-bad: a fresh value replaces it. */
+  overwrite?: Map<string, Set<string>>;
 }
 
 /**
@@ -48,7 +50,7 @@ export function mergeCatalogs(
     const merged: Record<string, string> = { ...existingEntries };
 
     for (const [key, value] of Object.entries(generatedEntries)) {
-      if (opts.force || !(key in existingEntries)) {
+      if (opts.force || !(key in existingEntries) || opts.overwrite?.get(locale)?.has(key)) {
         merged[key] = value;
       }
     }

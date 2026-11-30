@@ -3,7 +3,6 @@ import { relative } from "node:path";
 import { glob } from "glob";
 import ora from "ora";
 import chalk from "chalk";
-import pLimit from "p-limit";
 import {
   loadConfig,
   loadState,
@@ -16,7 +15,9 @@ import {
 import { extractStringsFromSource } from "../parser/extractor.js";
 import { scanReferencedKeys } from "../parser/referenced-keys.js";
 import { createProvider } from "../ai/provider.js";
-import type { AIProvider, TranslationRequest } from "../ai/provider.js";
+import type { AIProvider } from "../ai/provider.js";
+import { translateLocale, type EngineEntry, type LocaleOutcome } from "../translate/engine.js";
+import { seedFromCatalogs } from "../translate/seed.js";
 import { writeMergedCatalogs } from "../output/formats.js";
 import { validateTranslation } from "../output/validator.js";
 import { loadApiKey, clearKeys } from "../utils/keys.js";
@@ -24,7 +25,7 @@ import { loadProjectEnv } from "../utils/env.js";
 import { logUsage } from "../api/client.js";
 import { logger, redact } from "../utils/logger.js";
 import { summarizeBatchFailures } from "../utils/translate-failures.js";
-import { TransiaError, ExitCode } from "../utils/errors.js";
+import { ExitCode } from "../utils/errors.js";
 
 interface TranslateOptions {
   target?: string;
@@ -34,8 +35,6 @@ interface TranslateOptions {
   dryRun?: boolean;
   verbose?: boolean;
 }
-
-const BATCH_SIZE = 50;
 
 export async function translateCommand(
   projectRoot: string,
@@ -171,30 +170,58 @@ export async function translateCommand(
       saveState(projectRoot, state);
     };
 
-    const stringsToTranslate = new Map([...delta.newStrings]);
+    void delta; // detectDelta refreshes sources/context on state entries in place
 
-    // For each target locale, also check for missing translations
-    for (const locale of targetLocales) {
-      for (const [hash, _entry] of allExtracted) {
-        if (stringsToTranslate.has(hash)) continue;
-        const existing = state.strings[hash];
-        if (existing && !existing.translations[locale]) {
-          stringsToTranslate.set(hash, allExtracted.get(hash)!);
-        }
-      }
+    const validateFor = (original: string, value: string, locale: string, source?: string) =>
+      validateTranslation(
+        source ?? "catalog", // file:line — readable in warnings (was the 64-hex hash)
+        original,
+        value,
+        locale, // enables per-locale ICU plural-category checks
+        config.output.format, // next-intl → validated with the runtime ICU parser
+        { quiet: source === undefined }, // re-checking a committed catalog value: no noise
+      );
+
+    // BT-8: state is git-ignored, so a fresh clone / CI starts empty. Reuse what
+    // the committed catalogs already hold instead of paying to re-translate it.
+    const seed = options.force
+      ? { adopted: 0, replace: new Map<string, Set<string>>() }
+      : seedFromCatalogs(projectRoot, config, state, allExtracted, targetLocales, (original, value, locale) =>
+          validateFor(original, value, locale).valid,
+        );
+    const seeded = seed.adopted;
+    if (seeded > 0) {
+      logger.info(`Reused ${seeded} translation(s) already in ${config.output.path}/ — no API cost.`);
     }
 
-    if (stringsToTranslate.size === 0) {
+    // BT-8: each locale gets only the strings IT is missing (not the union).
+    const work = new Map<string, EngineEntry[]>();
+    const needed = new Set<string>();
+    for (const locale of targetLocales) {
+      const entries: EngineEntry[] = [];
+      for (const [hash, str] of allExtracted) {
+        if (state.strings[hash]?.translations[locale]) continue;
+        entries.push({ hash, original: str.original, context: str.context, source: str.source });
+        needed.add(hash);
+      }
+      if (entries.length > 0) work.set(locale, entries);
+    }
+    const totalPairs = [...work.values()].reduce((n, e) => n + e.length, 0);
+
+    if (totalPairs === 0) {
       logger.info(
         chalk.green("All strings are already translated. Nothing to do."),
       );
       if (options.dryRun) return; // a dry run never writes (or prunes) anything
+      if (process.exitCode === ExitCode.PARTIAL_ERROR) process.exitCode = undefined; // nothing left over now
+      if (seeded > 0) saveState(projectRoot, state);
       // Merge current state into the existing catalogs (non-destructive).
       const written = writeMergedCatalogs(projectRoot, state, config, targetLocales, {
         force: !!options.force,
         prune,
         live,
         referenced: referencedKeys,
+        overwrite: seed.replace,
       });
       pruneStateAndSave();
       logger.info(
@@ -211,20 +238,18 @@ export async function translateCommand(
       console.log(chalk.bold("Dry run — strings to translate:"));
       console.log("");
       let count = 0;
-      for (const [hash, str] of stringsToTranslate) {
+      for (const hash of needed) {
+        const str = allExtracted.get(hash)!;
         count++;
         if (count > 20) {
-          console.log(
-            chalk.dim(`  ... and ${stringsToTranslate.size - 20} more`),
-          );
+          console.log(chalk.dim(`  ... and ${needed.size - 20} more`));
           break;
         }
         console.log(`  ${chalk.cyan(str.source)}: "${str.original}"`);
       }
       console.log("");
-      console.log(
-        `Total: ${stringsToTranslate.size} strings × ${targetLocales.length} locales = ${stringsToTranslate.size * targetLocales.length} translations`,
-      );
+      const perLocale = [...work].map(([l, e]) => `${l}: ${e.length}`).join(", ");
+      console.log(`Total: ${totalPairs} translations (${perLocale})`);
       console.log(
         `Provider: ${providerName} (${config.provider.model ?? "default model"})`,
       );
@@ -240,115 +265,58 @@ export async function translateCommand(
     );
     provider = p;
 
-    // Prepare batches
-    const stringsList = Array.from(stringsToTranslate.entries());
-    const batches: Array<
-      Array<[string, StateExtractedString]>
-    > = [];
-    for (let i = 0; i < stringsList.length; i += BATCH_SIZE) {
-      batches.push(stringsList.slice(i, i + BATCH_SIZE));
-    }
+    const outcomes = new Map<string, LocaleOutcome & { total: number }>();
 
-    let totalTranslated = 0;
-    let totalTokens = 0;
-    let failedBatches = 0;
-    let validationFailures = 0;
-    const batchErrorMessages: string[] = [];
-
-    const limit = pLimit(3);
-
-    for (const locale of targetLocales) {
-      const localeSpinner = ora(
-        `Translating to ${chalk.bold(locale)}... [0/${batches.length} batches]`,
-      ).start();
-
-      let batchesDone = 0;
-
-      const batchPromises = batches.map((batch, batchIndex) =>
-        limit(async () => {
-          const request: TranslationRequest = {
-            strings: batch.map(([hash, str]) => ({
-              key: hash,
-              original: str.original,
-              context: str.context,
-            })),
-            sourceLocale: config.sourceLocale,
-            targetLocale: locale,
-            glossary: config.translation?.glossary?.[locale],
-            doNotTranslate: config.translation?.doNotTranslate,
-            formality: config.translation?.formality,
-            format: config.output.format,
-          };
-
-          try {
-            const result = await p.translate(request);
-
-            // Validate and merge translations
-            for (const [hash, str] of batch) {
-              const translated = result.translations.get(hash);
-              if (translated) {
-                const validation = validateTranslation(
-                  str.source, // file:line — readable in warnings (was the 64-hex hash)
-                  str.original,
-                  translated,
-                  locale, // enables per-locale ICU plural-category checks
-                  config.output.format, // next-intl → validated with the runtime ICU parser
-                );
-                if (validation.valid) {
-                  mergeTranslations(
-                    state,
-                    hash,
-                    str,
-                    locale,
-                    translated,
-                    p.name,
-                  );
-                  totalTranslated++;
-                } else {
-                  // Surface the failure instead of silently dropping it; the
-                  // string stays untranslated and is retried on the next run.
-                  validationFailures++;
-                  logger.warn(
-                    `Rejected ${locale} translation for ${str.source} — ${validation.errors.join("; ")}`,
-                  );
-                }
-              }
-            }
-
-            totalTokens += result.tokensUsed;
-          } catch (error) {
-            failedBatches++;
-            const msg =
-              error instanceof Error ? error.message : String(error);
-            batchErrorMessages.push(msg);
-            logger.debug(
-              `Batch ${batchIndex + 1} failed for ${locale}: ${msg}`,
-            );
-
-            // Re-throw auth errors
-            if (error instanceof TransiaError && error.code === ExitCode.AUTH_ERROR) {
-              throw error;
-            }
-          }
-
-          batchesDone++;
-          localeSpinner.text = `Translating to ${chalk.bold(locale)}... [${batchesDone}/${batches.length} batches]`;
-
-          // Checkpoint: save state periodically
-          if (batchesDone % 5 === 0) {
-            saveState(projectRoot, state);
-          }
-        }),
+    for (const [locale, entries] of work) {
+      const localeSpinner = ora(`Translating to ${chalk.bold(locale)}...`).start();
+      const outcome = await translateLocale(
+        p,
+        entries,
+        {
+          sourceLocale: config.sourceLocale,
+          targetLocale: locale,
+          glossary: config.translation?.glossary?.[locale],
+          doNotTranslate: config.translation?.doNotTranslate,
+          formality: config.translation?.formality,
+          format: config.output.format,
+        },
+        {
+          validate: (entry, value) => validateFor(entry.original, value, locale, entry.source),
+          onTranslated: (entry, value) => {
+            mergeTranslations(state, entry.hash, allExtracted.get(entry.hash)!, locale, value, p.name);
+          },
+          onBatchDone: (done, total) => {
+            localeSpinner.text = `Translating to ${chalk.bold(locale)}... [${done}/${total} batches]`;
+            if (done % 5 === 0) saveState(projectRoot, state); // checkpoint paid work
+          },
+        },
       );
-
-      await Promise.all(batchPromises);
-
-      // Save state after each locale
       saveState(projectRoot, state);
+      outcomes.set(locale, { ...outcome, total: entries.length });
 
-      localeSpinner.succeed(
-        `Translated to ${chalk.bold(locale)} [${batches.length} batches]`,
-      );
+      // E2-11: the per-locale line tells the truth.
+      const ok = outcome.translated.length;
+      const problems = [
+        outcome.failed > 0 ? `${outcome.failed} failed` : "",
+        outcome.rejected.length > 0 ? `${outcome.rejected.length} rejected` : "",
+        outcome.dropped.length > 0 ? `${outcome.dropped.length} not returned` : "",
+      ].filter(Boolean);
+      if (ok === entries.length) localeSpinner.succeed(`Translated ${ok} string(s) to ${chalk.bold(locale)}`);
+      else if (ok === 0) localeSpinner.fail(`${chalk.bold(locale)}: ${ok}/${entries.length} translated (${problems.join(", ")})`);
+      else localeSpinner.warn(`${chalk.bold(locale)}: ${ok}/${entries.length} translated (${problems.join(", ")})`);
+
+      for (const r of outcome.rejected) {
+        // Surface the failure instead of silently dropping it; the string stays
+        // untranslated and is retried on the next run.
+        logger.warn(`Rejected ${locale} translation for ${r.source} — ${r.reason}`);
+      }
+      if (outcome.dropped.length > 0) {
+        logger.warn(
+          `${locale}: the model left out ${outcome.dropped.length} string(s), even when asked again: ` +
+            outcome.dropped.slice(0, 5).join(", ") +
+            (outcome.dropped.length > 5 ? ", …" : ""),
+        );
+      }
     }
 
     // Step 5: Write output files (merge into existing catalogs, non-destructive)
@@ -359,6 +327,7 @@ export async function translateCommand(
       prune,
       live,
       referenced: referencedKeys,
+      overwrite: seed.replace, // committed values the validator rejected → replaced
     });
     pruneStateAndSave();
 
@@ -367,11 +336,22 @@ export async function translateCommand(
     );
 
     // Summary
+    const all = [...outcomes.values()];
+    const translatedPairs = all.reduce((n, o) => n + o.translated.length, 0);
+    const failed = all.reduce((n, o) => n + o.failed, 0);
+    const rejected = all.reduce((n, o) => n + o.rejected.length, 0);
+    const dropped = all.reduce((n, o) => n + o.dropped.length, 0);
+    const tokens = all.reduce((n, o) => n + o.tokens, 0);
+    const leftOver = totalPairs - translatedPairs;
+
     console.log("");
-    console.log(chalk.green.bold("  Translation complete!"));
+    if (leftOver === 0) console.log(chalk.green.bold("  Translation complete!"));
+    else if (translatedPairs === 0) console.log(chalk.red.bold("  Translation failed — nothing was translated."));
+    else console.log(chalk.yellow.bold("  Translation finished with problems."));
     console.log("");
     console.log(
-      `  ${chalk.dim("Strings translated:")} ${totalTranslated}`,
+      `  ${chalk.dim("Strings translated:")} ${translatedPairs} of ${totalPairs}` +
+        (seeded > 0 ? chalk.dim(` (+${seeded} reused from catalogs)`) : ""),
     );
     console.log(
       `  ${chalk.dim("Target locales:")}     ${targetLocales.join(", ")}`,
@@ -380,15 +360,11 @@ export async function translateCommand(
       `  ${chalk.dim("Provider:")}           ${providerName}`,
     );
     console.log(
-      `  ${chalk.dim("Tokens used:")}        ${totalTokens.toLocaleString()}`,
+      `  ${chalk.dim("Tokens used:")}        ${tokens.toLocaleString()}`,
     );
-    if (failedBatches > 0) {
-      console.log(
-        chalk.yellow(
-          `  ${failedBatches} batch(es) failed. Run again to retry.`,
-        ),
-      );
-      const reasons = redact(summarizeBatchFailures(batchErrorMessages));
+    if (failed > 0) {
+      console.log(chalk.yellow(`  ${failed} string(s) failed to translate. Run again to retry.`));
+      const reasons = redact(summarizeBatchFailures(all.flatMap((o) => o.errors)));
       if (reasons) {
         console.log(chalk.yellow("  Reasons:"));
         for (const line of reasons.split("\n")) {
@@ -396,29 +372,39 @@ export async function translateCommand(
         }
       }
     }
-    if (validationFailures > 0) {
+    if (rejected > 0) {
       console.log(
         chalk.yellow(
-          `  ${validationFailures} translation(s) rejected by validation (placeholder/brace issues) and left untranslated. Run again to retry.`,
+          `  ${rejected} translation(s) rejected by validation (placeholder/brace issues) and left untranslated. Run again to retry.`,
         ),
+      );
+    }
+    if (dropped > 0) {
+      console.log(
+        chalk.yellow(`  ${dropped} string(s) not returned by the model and left untranslated. Run again to retry.`),
       );
     }
     console.log("");
 
-    if (failedBatches > 0) {
+    // Anything left untranslated is a partial run — scripts and CI must see it.
+    if (leftOver > 0) {
       process.exitCode = ExitCode.PARTIAL_ERROR;
+    } else if (process.exitCode === ExitCode.PARTIAL_ERROR) {
+      process.exitCode = undefined; // an earlier pass (smart mode) left it; this one finished
     }
 
-    // H5: Log usage to server (best-effort)
-    if (totalTranslated > 0) {
-      for (const locale of targetLocales) {
-        await logUsage({
-          stringsTranslated: totalTranslated,
-          tokensUsed: totalTokens,
-          provider: providerName,
-          locale,
-        });
-      }
+    // Usage (best-effort): one report per locale with THAT locale's numbers (BT-6).
+    // The server attributes a log to a project only via its API key (written to
+    // .env.local by init, loaded with the provider keys) — without it, it's dropped.
+    for (const [locale, o] of outcomes) {
+      if (o.translated.length === 0 && o.tokens === 0) continue; // nothing spent
+      await logUsage({
+        projectApiKey: process.env.TRANSIA_PROJECT_API_KEY || undefined,
+        stringsTranslated: o.translated.length,
+        tokensUsed: o.tokens,
+        provider: providerName,
+        locale,
+      });
     }
   } finally {
     provider?.destroy();
