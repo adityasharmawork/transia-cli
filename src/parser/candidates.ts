@@ -4,6 +4,7 @@ import { isTranslatableString } from "./filters.js";
 import { sanitizeForPrompt } from "./sanitizer.js";
 import { hashString } from "../utils/crypto.js";
 import { logger } from "../utils/logger.js";
+import { escapeIcuText, icuArgName } from "./icu.js";
 
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
@@ -694,8 +695,9 @@ function assignInterpNames(
     const exprText = source.slice(r.exprStart, r.exprEnd);
     let name = nameByExpr.get(exprText);
     if (name === undefined) {
-      name = r.baseName;
-      for (let n = 2; used.has(name); n++) name = `${r.baseName}${n}`;
+      const base = icuArgName(r.baseName); // `{$total}` is invalid ICU (BP-6)
+      name = base;
+      for (let n = 2; used.has(name); n++) name = `${base}${n}`;
       used.add(name);
       nameByExpr.set(exprText, name);
       interpolations.push({ name, exprStart: r.exprStart, exprEnd: r.exprEnd });
@@ -723,7 +725,7 @@ interface CompoundRun {
  *     never truncate differently than today or invent a bad placeholder.
  * `{/* … *\/}` comment containers are ignored (neither counted nor disqualifying).
  */
-function jsxCompoundRun(node: any, source: string): CompoundRun | null {
+function jsxCompoundRun(node: any, source: string, icu = true): CompoundRun | null {
   const children: any[] = node?.children ?? [];
   if (children.length === 0) return null;
 
@@ -797,8 +799,17 @@ function jsxCompoundRun(node: any, source: string): CompoundRun | null {
   const { names, interpolations } = assignInterpNames(raws, source);
   let message = "";
   let k = 0;
-  for (const tok of tokens) {
-    message += "text" in tok ? tok.text : `{${names[k++]}}`;
+  for (let ti = 0; ti < tokens.length; ti++) {
+    const tok = tokens[ti];
+    if ("text" in tok) {
+      // ICU-escape the literal text; an edge touching a placeholder counts as a
+      // syntax neighbour, so "delete '{name}'" keeps its quotes (BP-5).
+      message += icu
+        ? escapeIcuText(tok.text, { before: ti > 0 && !("text" in tokens[ti - 1]), after: ti < tokens.length - 1 && !("text" in tokens[ti + 1]) })
+        : tok.text;
+    } else {
+      message += `{${names[k++]}}`;
+    }
   }
 
   return { message, interpolations, start, end };
@@ -944,7 +955,12 @@ function jsxRichRun(node: any, source: string): RichRun | null {
   for (let i = firstIdx; i <= lastIdx; i++) {
     const child = children[i];
     if (child.type === "JSXText") {
-      message += cleanJsxText(child.value);
+      const isSyntax = (c: any) =>
+        !!c && (c.type === "JSXElement" || (c.type === "JSXExpressionContainer" && c.expression?.type !== "JSXEmptyExpression"));
+      message += escapeIcuText(cleanJsxText(child.value), {
+        before: i > firstIdx && isSyntax(children[i - 1]),
+        after: i < lastIdx && isSyntax(children[i + 1]),
+      });
     } else if (child.type === "JSXExpressionContainer") {
       if (child.expression?.type === "JSXEmptyExpression") continue;
       message += `{${interpNames[interpK++]}}`;
@@ -959,7 +975,7 @@ function jsxRichRun(node: any, source: string): RichRun | null {
         openEnd: child.openingElement.end,
         elementName: simple.tag,
       });
-      message += `<${tagName}>${simple.innerText}</${tagName}>`;
+      message += `<${tagName}>${escapeIcuText(simple.innerText, { before: true, after: true })}</${tagName}>`;
     }
   }
 
@@ -999,9 +1015,6 @@ function pluralCountOperand(test: any): { expr: any; negated: boolean } | null {
  * (e.g. "#channel") would be read as the formatted count, and `{` / `}` as an
  * argument. The intentional `#` for the count is inserted separately, unescaped.
  */
-function escapeIcuPluralText(s: string): string {
-  return s.replace(/'/g, "''").replace(/[{}#<]/g, (c) => `'${c}'`);
-}
 
 /**
  * Render one ternary branch to ICU plural sub-message text: a StringLiteral is its
@@ -1016,14 +1029,18 @@ function pluralBranchText(
   countText: string,
 ): { text: string; hasCountInterp: boolean } | null {
   if (branch?.type === "StringLiteral") {
-    return { text: escapeIcuPluralText(branch.value), hasCountInterp: false };
+    return { text: escapeIcuText(branch.value, { extra: "#" }), hasCountInterp: false };
   }
   if (branch?.type === "TemplateLiteral") {
     const { quasis, expressions } = branch;
     let text = "";
     let hasCountInterp = false;
     for (let i = 0; i < quasis.length; i++) {
-      text += escapeIcuPluralText(quasis[i].value.cooked ?? quasis[i].value.raw);
+      text += escapeIcuText(quasis[i].value.cooked ?? quasis[i].value.raw, {
+        extra: "#",
+        before: i > 0,
+        after: i < expressions.length,
+      });
       if (i < expressions.length) {
         if (source.slice(expressions[i].start, expressions[i].end) !== countText) return null;
         text += "#"; // the count — intentional, must stay unescaped
@@ -1096,7 +1113,15 @@ function contentRegion(node: any): [number, number] {
  * markup falls back to per-node extraction. Compound interpolation (F5) is valid
  * in both formats and is never gated here. Defaults to on.
  */
+/** Roles whose message is one raw literal (escaped in record()). */
+const LITERAL_ROLES = new Set<CandidateRole>(["jsx-text", "jsx-attr", "jsx-expr-string", "conditional"]);
+
 export interface RecordOptions {
+  /**
+   * ICU-escape literal text (apostrophes that would swallow a placeholder,
+   * literal { } <). next-intl ONLY — i18next text isn't ICU. Default on.
+   */
+  icu?: boolean;
   richText?: boolean;
   /**
    * Join a `count === 1 ? singular : plural` ternary into one ICU plural message
@@ -1120,6 +1145,9 @@ export function recordCandidates(
 ): Candidate[] {
   const richText = opts.richText ?? true;
   const plural = opts.plural ?? true;
+  // ICU-escape literal text in every message (next-intl compiles all messages
+  // with intl-messageformat). i18next isn't ICU: its text stays verbatim.
+  const icu = opts.icu ?? true;
   const candidates: Candidate[] = [];
 
   // Byte regions already claimed by a joined run (compound or rich). Every leaf
@@ -1173,7 +1201,10 @@ export function recordCandidates(
 
     const line = path.node.loc?.start.line ?? 0;
     const column = path.node.loc?.start.column ?? 0;
-    const { sanitized } = sanitizeForPrompt(trimmed, `${filePath}:${line}`);
+    const { sanitized: plain } = sanitizeForPrompt(trimmed, `${filePath}:${line}`);
+    // Single-literal roles carry raw text; run/template/plural messages were
+    // escaped segment-by-segment when they were assembled.
+    const sanitized = icu && LITERAL_ROLES.has(role) ? escapeIcuText(plain) : plain;
 
     const elementName = enclosingElementName(path);
 
@@ -1207,7 +1238,7 @@ export function recordCandidates(
     // be translatable), matching the old guard: the leaves it spans belong to the
     // run and must not be recorded separately either way. Compound (no markup)
     // and rich (with markup) are mutually exclusive by the element-child test.
-    const compound = jsxCompoundRun(path.node, source);
+    const compound = jsxCompoundRun(path.node, source, icu);
     if (compound) {
       consumed.push(contentRegion(path.node));
       record(compound.start, compound.end, "jsx-compound", compound.message, path, {
@@ -1340,7 +1371,10 @@ export function recordCandidates(
 
       let fullText = "";
       for (let i = 0; i < quasis.length; i++) {
-        fullText += quasis[i].value.cooked ?? quasis[i].value.raw;
+        const quasi = quasis[i].value.cooked ?? quasis[i].value.raw;
+        fullText += icu
+          ? escapeIcuText(quasi, { before: i > 0, after: i < expressions.length })
+          : quasi;
         if (i < expressions.length) fullText += `{${names[i]}}`;
       }
 

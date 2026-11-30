@@ -108,6 +108,7 @@ export async function translateCommand(
         {
           richText: nextIntl, // rich text + ICU plurals are next-intl only
           plural: nextIntl,
+          icu: nextIntl, // ICU escaping is next-intl only
           includeAttributes: config.apply?.includeAttributes ?? [],
         },
       );

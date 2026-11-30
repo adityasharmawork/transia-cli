@@ -110,6 +110,7 @@ export function transformSource(
   const candidates = recordCandidates(source, filePath, {
     richText: nextIntl,
     plural: nextIntl,
+    icu: nextIntl, // must match the extract side (same hashes)
   });
 
   let keep = candidates.filter(
