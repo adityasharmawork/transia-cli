@@ -8,6 +8,8 @@ export interface PromptContext {
   doNotTranslate?: string[];
   /** Tone/register for the translation. */
   formality?: "formal" | "informal" | "neutral";
+  /** Catalog format; the ICU quoting rule applies to next-intl only. Default next-intl. */
+  format?: "next-intl" | "i18next";
 }
 
 const FORMALITY_INSTRUCTION: Record<NonNullable<PromptContext["formality"]>, string> = {
@@ -59,12 +61,18 @@ export function buildTranslationPrompt(ctx: PromptContext): {
     ? "- Maintain the same tone as the original"
     : "- Maintain the same tone and formality level as the original";
 
+  // next-intl compiles messages as ICU; i18next text is literal (no quoting rule).
+  const icuRule =
+    ctx.format === "i18next"
+      ? ""
+      : "- Messages use ICU MessageFormat: text wrapped in straight apostrophes such as '{' or '<' is escaped literal text — keep those quoted segments exactly as they are. Never put a straight apostrophe (') directly before or after a {placeholder} or a <tag>: it would hide the placeholder. For elision before a placeholder (French l’{item}, Italian dell’{name}) use the typographic apostrophe ’ (U+2019) instead\n";
+
   const system = `You are a professional translator specializing in UI/UX content. Translate the following strings from ${ctx.sourceLocale} to ${ctx.targetLocale}.
 
 Rules:
 - Preserve all placeholders exactly as-is: {name}, {count}, etc.
 - Preserve HTML tags exactly as-is
-- For ICU plural messages like {count, plural, =1 {1 item} other {# items}}, keep the {count, plural, ...} wrapper, the # placeholder, and any exact-count case such as =1 {...} (translate its text, leave the selector as-is); then output the plural categories ${ctx.targetLocale}'s CLDR rules require (e.g. Arabic: zero, one, two, few, many, other; Russian/Polish: one, few, many, other; Japanese/Chinese: other only), writing a natural translation inside each category
+${icuRule}- For ICU plural messages like {count, plural, =1 {1 item} other {# items}}, keep the {count, plural, ...} wrapper, the # placeholder, and any exact-count case such as =1 {...} (translate its text, leave the selector as-is); then output the plural categories ${ctx.targetLocale}'s CLDR rules require (e.g. Arabic: zero, one, two, few, many, other; Russian/Polish: one, few, many, other; Japanese/Chinese: other only), writing a natural translation inside each category
 ${toneRule}
 - Do NOT translate brand names, technical terms, or proper nouns
 - Keep translations natural and culturally appropriate for the target locale

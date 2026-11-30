@@ -56,16 +56,17 @@ describe("validateTranslation — placeholder & brace integrity", () => {
 describe("validateTranslation — ICU plural categories per target locale", () => {
   const PLURAL_EN = "{count, plural, one {# item} other {# items}}";
 
-  it("errors when the translation is missing plural categories the locale requires", () => {
-    // Arabic needs zero/one/two/few/many/other — this only has one/other
+  it("warns (never rejects) when the translation is missing plural categories the locale requires", () => {
+    // Arabic needs zero/one/two/few/many/other — this only has one/other. ICU
+    // falls back to `other`; rejecting would leave NO translation (E2-7).
     const r = validateTranslation(
       "k",
       PLURAL_EN,
       "{count, plural, one {# عنصر} other {# عناصر}}",
       "ar",
     );
-    expect(r.valid).toBe(false);
-    expect(r.errors.join(" ")).toMatch(/plural|categor/i);
+    expect(r.valid).toBe(true);
+    expect(r.warnings.join(" ")).toMatch(/zero|two|few|many/);
   });
 
   it("accepts a complete set of the locale's plural categories", () => {
@@ -98,7 +99,8 @@ describe("validateTranslation — ICU plural categories per target locale", () =
       "{count, plural, =1 {# عنصر} other {# عناصر}}",
       "ar",
     );
-    expect(bad.valid).toBe(false); // missing zero/one/two/few/many for Arabic
+    expect(bad.valid).toBe(true); // still a plural (=1/other) — accepted…
+    expect(bad.warnings.join(" ")).toMatch(/few/); // …with a warning for the missing Arabic forms
     const good = validateTranslation(
       "k",
       src,
