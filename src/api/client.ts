@@ -122,6 +122,16 @@ export async function apiRequest<T>(
 
   if (!res.ok) {
     if (res.status === 401) {
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      // Managed translate also answers 401 for a bad PROJECT key — that's a config
+      // problem, not a logout: keep the session's verification (audit C3-7).
+      if (typeof body.error === "string" && /\bAPI key\b/i.test(body.error) && !/authentication token/i.test(body.error)) {
+        throw new TransiaError(
+          ExitCode.CONFIG_ERROR,
+          "Transia rejected this project's API key. Check TRANSIA_PROJECT_API_KEY in .env.local (re-run `transia init` to register the project again).",
+          { status: 401 },
+        );
+      }
       // The server just rejected this session: a cached "verified recently"
       // marker must not let the next command skip the check (audit R6).
       if (bearer) forgetVerification(bearer);

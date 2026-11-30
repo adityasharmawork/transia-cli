@@ -55,7 +55,10 @@ export async function translateCommand(
   // Load API key (skip for dry-run and managed provider)
   let apiKey = "";
   if (!options.dryRun && providerName !== "managed") {
-    apiKey = loadApiKey(projectRoot, providerName, config.provider.apiKeyEnv, config.providerPriority);
+    // A custom apiKeyEnv belongs to the CONFIGURED provider only: `--provider X`
+    // must never send that key to X's host (audit C3-2).
+    const apiKeyEnv = providerName === config.provider.name ? config.provider.apiKeyEnv : undefined;
+    apiKey = loadApiKey(projectRoot, providerName, apiKeyEnv, config.providerPriority);
   } else if (!options.dryRun && providerName === "managed") {
     // Managed mode reads TRANSIA_PROJECT_API_KEY from the environment, so the
     // project's .env.local/.env (where `init` writes that key) must be loaded.
@@ -396,13 +399,15 @@ export async function translateCommand(
     // Usage (best-effort): one report per locale with THAT locale's numbers (BT-6).
     // The server attributes a log to a project only via its API key (written to
     // .env.local by init, loaded with the provider keys) — without it, it's dropped.
-    for (const [locale, o] of outcomes) {
+    // Managed mode: the server already recorded (and bills) this usage when it
+    // translated — logging it again double-counts the quota (audit C3-1).
+    for (const [locale, o] of providerName === "managed" ? [] : outcomes) {
       if (o.translated.length === 0 && o.tokens === 0) continue; // nothing spent
       await logUsage({
         projectApiKey: process.env.TRANSIA_PROJECT_API_KEY || undefined,
         stringsTranslated: o.translated.length,
         tokensUsed: o.tokens,
-        provider: providerName,
+        provider: p.name, // the provider that actually translated (never "auto") (C3-15)
         locale,
       });
     }

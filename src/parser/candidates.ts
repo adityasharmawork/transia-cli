@@ -1511,7 +1511,10 @@ export function recordCandidates(
 
     const line = path.node.loc?.start.line ?? 0;
     const column = path.node.loc?.start.column ?? 0;
-    const { sanitized: plain } = sanitizeForPrompt(trimmed, `${filePath}:${line}`);
+    const { sanitized: plain, hadSecrets } = sanitizeForPrompt(trimmed, `${filePath}:${line}`);
+    // A string that LOOKS like it holds a secret is never a site: its redacted
+    // form ("[OPENAI_KEY_REDACTED]") would be shipped as the copy (audit A3-6).
+    if (hadSecrets) return;
     // Single-literal roles carry raw text; run/template/plural messages were
     // escaped segment-by-segment when they were assembled.
     const sanitized = icu && LITERAL_ROLES.has(role) ? escapeIcuText(plain) : plain;

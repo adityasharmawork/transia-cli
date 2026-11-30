@@ -490,3 +490,11 @@ describe("recordCandidates — ICU pluralization (F7)", () => {
     expect(cands.find((x) => x.role === "plural")).toBeUndefined();
   });
 });
+
+describe("R9 / A3-6 — redaction text never becomes shipped copy", () => {
+  it("a string that contained a secret-looking token is not recorded", () => {
+    const src = `export function F() { return <input placeholder="sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" aria-label="Paste your Bearer abcdefghijklmnopqrstuvwxyz123456 token" />; }`;
+    const out = recordCandidates(src, "F.tsx").map((c) => c.sanitized);
+    expect(out.some((m) => /REDACTED/.test(m))).toBe(false);
+  });
+});

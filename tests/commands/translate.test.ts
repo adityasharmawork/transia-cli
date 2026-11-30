@@ -31,7 +31,7 @@ vi.mock("../../src/ai/provider", async (orig) => {
     }),
   };
 });
-vi.mock("../../src/utils/keys", () => ({ loadApiKey: () => "test-key", clearKeys: () => {} }));
+vi.mock("../../src/utils/keys", () => ({ loadApiKey: vi.fn(() => "test-key"), clearKeys: () => {} }));
 vi.mock("../../src/api/client", () => ({ logUsage: vi.fn(async () => {}) }));
 
 import { translateCommand } from "../../src/commands/translate";
@@ -156,5 +156,40 @@ describe("R8a review — command", () => {
     behaviour.drop = undefined;
     await translateCommand(root, {});
     expect(process.exitCode ?? 0).toBe(0);
+  });
+});
+
+describe("R9 — money + secrets", () => {
+  const setProvider = (provider: Record<string, string>) => {
+    const cfg = JSON.parse(readFileSync(join(root, "transia.config.json"), "utf8"));
+    cfg.provider = provider;
+    writeFileSync(join(root, "transia.config.json"), JSON.stringify(cfg));
+  };
+
+  it("C3-1: managed mode doesn't log usage again (the server already recorded it)", async () => {
+    setProvider({ name: "managed" });
+    process.env.TRANSIA_PROJECT_API_KEY = "trn_proj_test";
+    try {
+      await translateCommand(root, {});
+    } finally {
+      delete process.env.TRANSIA_PROJECT_API_KEY;
+    }
+    expect(calls.length).toBeGreaterThan(0);
+    expect(vi.mocked(logUsage)).not.toHaveBeenCalled();
+  });
+
+  it("C3-15: usage names the provider that actually translated, not 'auto'", async () => {
+    setProvider({ name: "auto" });
+    await translateCommand(root, {});
+    expect(vi.mocked(logUsage).mock.calls[0][0].provider).toBe("fake");
+  });
+
+  it("C3-2: --provider other than the configured one never reuses that provider's apiKeyEnv", async () => {
+    const { loadApiKey } = await import("../../src/utils/keys");
+    setProvider({ name: "openai", apiKeyEnv: "MY_OPENAI_KEY" });
+    vi.mocked(loadApiKey).mockClear();
+    await translateCommand(root, { provider: "gemini" });
+    expect(vi.mocked(loadApiKey).mock.calls[0][1]).toBe("gemini");
+    expect(vi.mocked(loadApiKey).mock.calls[0][2]).toBeUndefined();
   });
 });
