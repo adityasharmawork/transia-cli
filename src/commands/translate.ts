@@ -287,7 +287,7 @@ export async function translateCommand(
               const translated = result.translations.get(hash);
               if (translated) {
                 const validation = validateTranslation(
-                  hash,
+                  str.source, // file:line — readable in warnings (was the 64-hex hash)
                   str.original,
                   translated,
                   locale, // enables per-locale ICU plural-category checks
