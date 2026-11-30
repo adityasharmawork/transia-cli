@@ -505,3 +505,13 @@ describe("R9 review — secret pattern boundaries", () => {
     expect(recordCandidates(src, "F.tsx").map((c) => c.sanitized)).toEqual(["Multitask-internationalization made simple"]);
   });
 });
+
+describe("R9 security review — no redaction bypass via a word-char prefix", () => {
+  it("a key glued to '_' or a digit is still caught (only a LETTER before 'sk-' exempts it)", async () => {
+    const { sanitizeForPrompt } = await import("../../src/parser/sanitizer");
+    for (const s of ["token_sk-abcdefghijklmnopqrstuvwx1234", "id1sk-abcdefghijklmnopqrstuvwx1234", "x_sk-ant-abcdefghijklmnopqrstuvwx"]) {
+      expect(sanitizeForPrompt(s).hadSecrets, s).toBe(true);
+    }
+    expect(sanitizeForPrompt("Multitask-internationalization made simple").hadSecrets).toBe(false);
+  });
+});
