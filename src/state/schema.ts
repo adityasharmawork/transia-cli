@@ -134,8 +134,10 @@ export function createDefaultConfig(
 
   const include =
     detectedDirs.length > 0
-      ? detectedDirs.map((dir) => `${dir}/**/*.{tsx,jsx}`)
-      : ["src/**/*.{tsx,jsx}", "app/**/*.{tsx,jsx}"];
+      ? // .js too: a JavaScript Next.js app (create-next-app --js) writes JSX in
+        // .js files, and would otherwise scan zero files (audit E2-1).
+        detectedDirs.map((dir) => `${dir}/**/*.{tsx,jsx,js}`)
+      : ["src/**/*.{tsx,jsx,js}", "app/**/*.{tsx,jsx,js}"];
 
   const config: TransiaConfig = {
     version: 1,

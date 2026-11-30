@@ -177,6 +177,15 @@ export function wrapLayoutForNextIntl(source: string): LayoutWrapResult {
   } else {
     insertions.push({ pos: htmlOpen.end - 1, text: " lang={locale}" });
   }
+  // …and <html dir> from the locale (replace a hard-coded one).
+  const dirAttr = htmlOpen.attributes?.find(
+    (a: any) => a.type === "JSXAttribute" && a.name?.name === "dir",
+  );
+  if (!dirAttr) {
+    insertions.push({ pos: htmlOpen.end - 1, text: ` ${HTML_DIR_ATTR}` });
+  } else if (isHardCodedDir(dirAttr)) {
+    edits.push({ start: dirAttr.start, end: dirAttr.end, replacement: HTML_DIR_ATTR });
+  }
 
   // Wrap the <body> children in the provider.
   insertions.push({
@@ -256,6 +265,21 @@ function unwrapTs(node: any): any {
  * confidently rewrite — including a function-form config (`phase => config`),
  * which next-intl can't wrap — so the caller can print manual instructions.
  */
+/**
+ * `<html dir>` from the active locale (audit E2-8): setup only set `lang`, so
+ * Arabic/Hebrew/Persian/Urdu pages rendered left-to-right. Decided by the
+ * locale's SCRIPT (likely-subtags maximization), so ku-Arab / pa-Arab / ks / pnb
+ * are RTL and sd-Deva is LTR — a language list gets those wrong. Inline (no
+ * import, works with any path aliases); an invalid tag falls back to "ltr".
+ */
+export const HTML_DIR_ATTR =
+  'dir={(() => { try { return ["Arab", "Hebr", "Thaa", "Syrc", "Adlm", "Nkoo", "Rohg", "Mand", "Samr"].includes(new Intl.Locale(locale).maximize().script ?? "") ? "rtl" : "ltr"; } catch { return "ltr"; } })()}';
+
+/** Replace a HARD-CODED dir (dir="ltr"); a computed dir={…} is the user's — keep it. */
+export function isHardCodedDir(attr: any): boolean {
+  return attr?.value?.type === "StringLiteral";
+}
+
 export function addNextIntlPlugin(source: string): {
   output: string;
   changed: boolean;
@@ -295,6 +319,10 @@ export function addNextIntlPlugin(source: string): {
   let statementStart: number | null = null;
   let declStart: number | null = null;
   let declEnd: number | null = null;
+  // `module.exports = …` in a file with no import/export is CommonJS: an ESM
+  // `import` there makes Node throw "module is not defined in ES module scope"
+  // and breaks next dev/build (audit BS-3).
+  let viaModuleExports = false;
   // A function-form config can't be wrapped by withNextIntl — refuse it.
   let functionForm = false;
 
@@ -340,6 +368,7 @@ export function addNextIntlPlugin(source: string): {
         statementStart = path.parentPath?.node?.start ?? path.node.start;
         declStart = r.start;
         declEnd = r.end;
+        viaModuleExports = true;
       }
     },
   });
@@ -355,8 +384,19 @@ export function addNextIntlPlugin(source: string): {
       0,
     ) || 0;
 
+  const hasEsmSyntax = ast.program.body.some(
+    (n: any) =>
+      n.type === "ImportDeclaration" ||
+      n.type === "ExportDefaultDeclaration" ||
+      n.type === "ExportNamedDeclaration" ||
+      n.type === "ExportAllDeclaration",
+  );
+  const pluginImport =
+    viaModuleExports && !hasEsmSyntax
+      ? `const createNextIntlPlugin = require("next-intl/plugin");\n`
+      : `import createNextIntlPlugin from "next-intl/plugin";\n`;
   const insertions: Insertion[] = [
-    { pos: directivesEnd, text: `import createNextIntlPlugin from "next-intl/plugin";\n` },
+    { pos: directivesEnd, text: pluginImport },
     {
       pos: statementStart,
       text: `const withNextIntl = createNextIntlPlugin("./i18n/request.ts");\n\n`,

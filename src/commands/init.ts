@@ -30,12 +30,46 @@ function detectFramework(projectRoot: string): string {
   return "React";
 }
 
-function detectDirs(projectRoot: string): string[] {
+export function detectDirs(projectRoot: string): string[] {
   const dirs: string[] = [];
   if (existsSync(resolve(projectRoot, "app"))) dirs.push("app");
   if (existsSync(resolve(projectRoot, "src"))) dirs.push("src");
   if (existsSync(resolve(projectRoot, "pages"))) dirs.push("pages");
+  // A root components/ is the default for create-next-app without src/ and for
+  // shadcn/ui — it was silently never scanned (audit E2-1). (src/components is
+  // already covered by src/.)
+  if (existsSync(resolve(projectRoot, "components"))) dirs.push("components");
   return dirs;
+}
+
+/** .gitignore patterns that cover `.env.local` (leading whitespace is significant in gitignore). */
+const ENV_LOCAL_PATTERN = /^\/?(\.env\.local|\.env\*\.local|\.env\*|\*\.local|\.env\.\*)\s*$/;
+/** A negation that re-includes it (`!.env.local`, `!.env*.local`). */
+const ENV_LOCAL_NEGATION = /^!\/?\.env(\*|\.local|\*\.local)\s*$/;
+
+/** Is `.env.local` ignored? The LAST matching line wins, like git. */
+function envLocalIgnored(content: string): boolean {
+  let ignored = false;
+  for (const raw of content.split(/\r?\n/)) {
+    if (ENV_LOCAL_PATTERN.test(raw)) ignored = true;
+    else if (ENV_LOCAL_NEGATION.test(raw)) ignored = false;
+  }
+  return ignored;
+}
+
+/**
+ * Entries init must add to .gitignore (`existing` = its content, or null if
+ * there is none). The project API key init writes to .env.local is a secret:
+ * make sure it can't be committed, even in a repo whose .gitignore doesn't cover
+ * `.env*` (audit BS-8).
+ */
+export function gitignoreAdditions(existing: string | null, opts: { wroteSecret: boolean }): string[] {
+  const content = existing ?? "";
+  const entries: string[] = [];
+  if (opts.wroteSecret && !envLocalIgnored(content)) entries.push(".env.local");
+  if (!content.includes(".transia-state.json")) entries.push(".transia-state.json");
+  if (!content.includes(".transia-state.json.bak")) entries.push(".transia-state.json.bak");
+  return entries;
 }
 
 async function promptOptions(framework: string) {
@@ -193,6 +227,7 @@ export async function initCommand(
       })
     : basename(projectRoot);
 
+  let wroteSecret = false; // set once the project API key is in .env.local
   const regSpinner = ora("Registering project on Transia dashboard...").start();
   try {
     const result = await createProject({
@@ -219,6 +254,7 @@ export async function initCommand(
         { mode: 0o600 },
       );
     }
+    wroteSecret = true;
 
     regSpinner.succeed("Project registered on dashboard");
   } catch (error) {
@@ -230,22 +266,14 @@ export async function initCommand(
     );
   }
 
-  // Add .transia-state.json to .gitignore if it exists
+  // Keep Transia's state — and the .env.local secret — out of git. A secret is
+  // protected even when there is no .gitignore yet (we create one).
   const gitignorePath = resolve(projectRoot, ".gitignore");
-  if (existsSync(gitignorePath)) {
-    const gitignore = readFileSync(gitignorePath, "utf-8");
-    const entries: string[] = [];
-    if (!gitignore.includes(".transia-state.json")) {
-      entries.push(".transia-state.json");
-    }
-    if (!gitignore.includes(".transia-state.json.bak")) {
-      entries.push(".transia-state.json.bak");
-    }
+  const hasGitignore = existsSync(gitignorePath);
+  if (hasGitignore || wroteSecret) {
+    const entries = gitignoreAdditions(hasGitignore ? readFileSync(gitignorePath, "utf-8") : null, { wroteSecret });
     if (entries.length > 0) {
-      appendFileSync(
-        gitignorePath,
-        "\n# Transia\n" + entries.join("\n") + "\n",
-      );
+      appendFileSync(gitignorePath, "\n# Transia\n" + entries.join("\n") + "\n");
       logger.debug("Added Transia entries to .gitignore");
     }
   }

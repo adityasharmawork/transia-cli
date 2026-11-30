@@ -57,7 +57,7 @@ describe("next-prefix generators", () => {
     expect(src).toContain("hasLocale(routing.locales, locale)");
     expect(src).toContain("notFound()");
     expect(src).toContain("setRequestLocale(locale)");
-    expect(src).toContain("<html lang={locale}>");
+    expect(src).toContain("<html lang={locale} dir={"); // + dir from the locale (E2-8)
     expect(src).toContain("NextIntlClientProvider");
     expect(() => parses(src)).not.toThrow();
   });
