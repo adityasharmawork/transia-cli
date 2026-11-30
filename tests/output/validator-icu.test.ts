@@ -115,3 +115,14 @@ describe("R7 review — select keys", () => {
     expect(v(original, "{status, select, active {En marcha} other {Detenido}}").valid).toBe(true);
   });
 });
+
+describe("R8 — quiet validation (catalog seeding)", () => {
+  it("quiet mode returns warnings without printing them", async () => {
+    const { vi } = await import("vitest");
+    const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    const r = validateTranslation("catalog", "{count, plural, =1 {1 file} other {# files}}", "{count, plural, =1 {1 archivo} other {# archivos}}", "es", "next-intl", { quiet: true });
+    expect(r.warnings.length).toBeGreaterThan(0);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+});

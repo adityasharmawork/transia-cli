@@ -172,13 +172,14 @@ export async function translateCommand(
 
     void delta; // detectDelta refreshes sources/context on state entries in place
 
-    const validateFor = (original: string, value: string, locale: string, source = "catalog") =>
+    const validateFor = (original: string, value: string, locale: string, source?: string) =>
       validateTranslation(
-        source, // file:line — readable in warnings (was the 64-hex hash)
+        source ?? "catalog", // file:line — readable in warnings (was the 64-hex hash)
         original,
         value,
         locale, // enables per-locale ICU plural-category checks
         config.output.format, // next-intl → validated with the runtime ICU parser
+        { quiet: source === undefined }, // re-checking a committed catalog value: no noise
       );
 
     // BT-8: state is git-ignored, so a fresh clone / CI starts empty. Reuse what
