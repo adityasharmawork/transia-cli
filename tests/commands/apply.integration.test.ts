@@ -111,11 +111,14 @@ describe("apply transformSource — corruption regressions", () => {
     expect(parseOk(out)).toBe(true);
   });
 
-  it("R4b: a parenthesized implicit-return arrow is safely skipped (left unchanged)", () => {
+  it("R4b: a parenthesized implicit-return arrow is wrapped OUTSIDE its parens (R3)", () => {
     const src = `export const C = () => (<button>Done it now</button>);`;
     const res = transformSource(src, "T.tsx", { knownHashes: knownFrom(src), format: "next-intl" });
-    expect(res.output).toBe(src);
-    expect(res.skippedComponents.length).toBeGreaterThan(0);
+    expect(res.output).toMatch(
+      /export const C = \(\) => \{ const t = useTranslations\(\); return \(<button>\{t\("[^"]+"\)\}<\/button>\); \};/,
+    );
+    expect(res.skippedComponents).toEqual([]);
+    expect(parseOk(res.output)).toBe(true);
   });
 });
 

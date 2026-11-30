@@ -122,13 +122,34 @@ export function transformSource(
   const componentPaths = [
     ...new Set(keep.map((c) => c.componentPath).filter((p) => p !== "")),
   ];
-  const hookPlan = planHooks(source, componentPaths, opts.format);
+  // First wrapped site per component: an existing hook is reused only if it is
+  // declared before it (else t() would hit the binding's TDZ) (R3 review).
+  const firstSiteByComponent = new Map<string, number>();
+  for (const c of keep) {
+    if (c.componentPath === "") continue;
+    const prev = firstSiteByComponent.get(c.componentPath);
+    if (prev === undefined || c.start < prev) firstSiteByComponent.set(c.componentPath, c.start);
+  }
+  const hookPlan = planHooks(source, componentPaths, opts.format, firstSiteByComponent);
 
-  // Drop sites whose component could not be safely wired with a hook.
+  // Drop sites whose component could not be safely wired with a hook. A site
+  // with no hook host at all (module-level helper / JSX, class component) is
+  // reported too — it used to be dropped silently, though it was translated.
+  const hostless = keep.some((c) => c.componentPath === "");
+  const inParams = (c: (typeof keep)[number]): boolean => {
+    const span = hookPlan.paramSpanByComponent.get(c.componentPath);
+    return !!span && c.start >= span[0] && c.end <= span[1];
+  };
+  const paramSites = keep.some(inParams);
   keep = keep.filter(
-    (c) => c.componentPath !== "" && !hookPlan.skippedComponents.has(c.componentPath),
+    (c) =>
+      c.componentPath !== "" && !hookPlan.skippedComponents.has(c.componentPath) && !inParams(c),
   );
-  const skipped = [...hookPlan.skippedComponents.keys()];
+  const skipped = [
+    ...hookPlan.skippedComponents.keys(),
+    ...(hostless ? ["(outside a component)"] : []),
+    ...(paramSites ? ["(parameter default value)"] : []),
+  ];
   if (keep.length === 0) {
     return { output: source, wrapped: 0, skippedComponents: skipped };
   }

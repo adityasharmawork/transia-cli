@@ -424,25 +424,197 @@ function enclosingCallName(path: any): string | undefined {
  * not the callback.
  */
 function enclosingComponentPath(path: any): string {
-  let fallback = "";
+  // Audit BA-3: a hook may only live at the top level of a component or custom
+  // hook (Rules of Hooks). Callbacks, event handlers and lowercase helpers
+  // INSIDE a component are skipped — they close over the component's `t`. A
+  // site with no such host (module-level helper / JSX, class component) gets ""
+  // and is skipped + reported by apply, never wired into the wrong function.
   let current = path.parentPath;
   while (current) {
     const type = current.node?.type;
-    if (type === "FunctionDeclaration") return String(current.node.start);
-    if (type === "ArrowFunctionExpression" || type === "FunctionExpression") {
-      const parentType = current.parentPath?.node?.type;
-      if (
-        parentType === "VariableDeclarator" ||
-        parentType === "ExportDefaultDeclaration" ||
-        parentType === "ExportNamedDeclaration"
-      ) {
-        return String(current.node.start);
-      }
-      if (fallback === "") fallback = String(current.node.start);
+    if (
+      (type === "FunctionDeclaration" ||
+        type === "FunctionExpression" ||
+        type === "ArrowFunctionExpression") &&
+      isHookHost(current)
+    ) {
+      return String(current.node.start);
     }
     current = current.parentPath;
   }
-  return fallback;
+  return "";
+}
+
+const COMPONENT_WRAPPERS = new Set(["forwardRef", "memo"]);
+
+/** `forwardRef` / `memo` / `React.forwardRef` / `React.memo`. */
+function isComponentWrapper(callee: any): boolean {
+  if (callee?.type === "Identifier") return COMPONENT_WRAPPERS.has(callee.name);
+  return (
+    callee?.type === "MemberExpression" &&
+    !callee.computed &&
+    callee.property?.type === "Identifier" &&
+    COMPONENT_WRAPPERS.has(callee.property.name)
+  );
+}
+
+const isHostName = (name: string | undefined): boolean =>
+  !!name && (/^[A-Z]/.test(name) || /^use[A-Z0-9]/.test(name));
+
+const CAST_WRAPPERS = new Set([
+  "TSAsExpression",
+  "TSSatisfiesExpression",
+  "TSNonNullExpression",
+  "TSTypeAssertion",
+  "ParenthesizedExpression",
+]);
+
+/** `const page: React.FC = …` / `FC<P>` / `FunctionComponent` — typed as a component. */
+function hasComponentType(id: any): boolean {
+  const t = id?.typeAnnotation?.typeAnnotation;
+  if (t?.type !== "TSTypeReference") return false;
+  const n = t.typeName;
+  const name = n?.type === "Identifier" ? n.name : n?.type === "TSQualifiedName" ? n.right?.name : undefined;
+  return name === "FC" || name === "FunctionComponent" || name === "VFC";
+}
+
+/** True if `name` is the module's default export (`export default page` / `export { page as default }`). */
+function isDefaultExportedName(fnPath: any, name: string): boolean {
+  const program = fnPath.findParent((p: any) => p.isProgram());
+  for (const stmt of program?.node.body ?? []) {
+    if (stmt.type === "ExportDefaultDeclaration" && stmt.declaration?.type === "Identifier" && stmt.declaration.name === name) {
+      return true;
+    }
+    if (stmt.type === "ExportNamedDeclaration" && !stmt.source) {
+      for (const sp of stmt.specifiers ?? []) {
+        const exported = sp.exported?.name ?? sp.exported?.value;
+        if (sp.local?.name === name && exported === "default") return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** `module.exports = …` / `exports.default = …` — a CommonJS default export. */
+function isCommonJsDefault(left: any): boolean {
+  if (left?.type !== "MemberExpression" || left.computed) return false;
+  const obj = left.object;
+  const prop = left.property?.name;
+  return (
+    (obj?.type === "Identifier" && obj.name === "module" && prop === "exports") ||
+    (obj?.type === "Identifier" && obj.name === "exports" && prop === "default")
+  );
+}
+
+/**
+ * Does this binding position name a component? `viaChain` = the function reached
+ * it through a HOC call chain (`observer(fn)`): then only a PascalCase / FC-typed
+ * owner or a NON-async default export qualifies — a `use*` name bound to a
+ * factory call (`const useModal = create(fn)`) is a store, not a hook host.
+ */
+function ownerIsHost(fnPath: any, owner: any, valueNode: any, viaChain: boolean, isAsync: boolean): boolean {
+  if (!owner) return false;
+  if (owner.type === "ExportDefaultDeclaration") return !(viaChain && isAsync);
+  if (owner.type === "VariableDeclarator" && owner.init === valueNode && owner.id?.type === "Identifier") {
+    const name = owner.id.name;
+    if (/^[A-Z]/.test(name) || hasComponentType(owner.id)) return true;
+    if (!viaChain && /^use[A-Z0-9]/.test(name)) return true;
+    return !viaChain && isDefaultExportedName(fnPath, name);
+  }
+  if (owner.type === "AssignmentExpression" && owner.right === valueNode) {
+    const left = owner.left;
+    if (isCommonJsDefault(left)) return true;
+    if (left.type === "Identifier") return /^[A-Z]/.test(left.name) || (!viaChain && /^use[A-Z0-9]/.test(left.name));
+    // Compound component: `Card.Header = () => …`
+    return left.type === "MemberExpression" && !left.computed && left.property?.type === "Identifier" && /^[A-Z]/.test(left.property.name);
+  }
+  // Router/config props that ARE rendered as components:
+  // `{ component: () => … }`, `{ notFoundComponent: … }`, `{ Header: () => … }`.
+  if (owner.type === "ObjectProperty" && owner.value === valueNode && !owner.computed) {
+    const key = owner.key?.name ?? owner.key?.value;
+    return typeof key === "string" && (/^[A-Z]/.test(key) || /component$/i.test(key));
+  }
+  return false;
+}
+
+/** Factories whose callback runs OUTSIDE render (stores, atoms, contexts, slices). */
+const FACTORY_CALLEES = new Set([
+  "create", "createStore", "createWithEqualityFn", "atom", "atomFamily", "createContext",
+  "createSlice", "createSelector", "createAsyncThunk", "defineStore", "defineConfig",
+]);
+
+/** Array / promise methods whose callbacks are loops or async continuations. */
+const CALLBACK_METHODS = new Set([
+  "map", "forEach", "filter", "reduce", "reduceRight", "flatMap", "some", "every",
+  "find", "findIndex", "findLast", "sort", "then", "catch", "finally",
+]);
+
+/**
+ * Can this function host a hook (Rules of Hooks)? Only in a DECLARATION-LIKE
+ * position: a declared component / custom hook (`function Card`, `function
+ * useX`, or a lowercase function that is the default export), a function bound
+ * to a PascalCase name / `: React.FC` / `use*` name, a default export (ESM or
+ * CommonJS), a compound member (`Card.Header = …`), a component-valued object
+ * property (`{ component: () => … }`), or the first argument of a HOC call chain
+ * ending in a PascalCase owner or a non-async default export (`observer(…)`,
+ * `connect(m)(…)`, `mobx.observer(…)`, `memo(forwardRef(…))`). NOT a host: a
+ * callback to an array/promise method or to a hook (`items.map(function
+ * Item(){})`, `useCallback(…)`), a store/context/atom factory callback
+ * (`create(fn)` runs at module load), or a config argument whose call is itself
+ * called (`connect(mapState)(Comp)`).
+ */
+function isHookHost(fnPath: any): boolean {
+  const node = fnPath.node;
+  const isAsync = !!node.async;
+  if (node.type === "FunctionDeclaration") {
+    const name = node.id?.name;
+    return (
+      isHostName(name) ||
+      fnPath.parentPath?.node?.type === "ExportDefaultDeclaration" ||
+      (!!name && isDefaultExportedName(fnPath, name))
+    );
+  }
+  // Climb through casts / parens to the value's real position.
+  let valuePath = fnPath;
+  let parent = fnPath.parentPath;
+  while (parent && CAST_WRAPPERS.has(parent.node.type)) {
+    valuePath = parent;
+    parent = parent.parentPath;
+  }
+  if (!parent) return false;
+  if (ownerIsHost(fnPath, parent.node, valuePath.node, false, isAsync)) return true;
+
+  if (parent.node.type === "CallExpression" && parent.node.arguments[0] === valuePath.node) {
+    const callee = parent.node.callee;
+    if (isComponentWrapper(callee)) return true;
+    if (callee?.type === "Identifier" && (/^use[A-Z0-9]/.test(callee.name) || FACTORY_CALLEES.has(callee.name))) {
+      return false;
+    }
+    if (
+      callee?.type === "MemberExpression" &&
+      !callee.computed &&
+      callee.property?.type === "Identifier" &&
+      CALLBACK_METHODS.has(callee.property.name)
+    ) {
+      return false;
+    }
+    // `connect(mapState)(Comp)`: the function's call is itself CALLED — it is a
+    // config argument, not the wrapped component.
+    const grand = parent.parentPath?.node;
+    if (grand?.type === "CallExpression" && grand.callee === parent.node) return false;
+    // Walk the HOC chain `hoc(a)(fn)` / `hoc(fn)` / `memo(hoc(fn))` to its owner.
+    let chain = parent;
+    while (
+      chain.parentPath &&
+      ((chain.parentPath.node.type === "CallExpression" &&
+        (chain.parentPath.node.callee === chain.node || chain.parentPath.node.arguments[0] === chain.node)) ||
+        CAST_WRAPPERS.has(chain.parentPath.node.type))
+    ) {
+      chain = chain.parentPath;
+    }
+    return ownerIsHost(fnPath, chain.parentPath?.node, chain.node, true, isAsync);
+  }
+  return false;
 }
 
 /**

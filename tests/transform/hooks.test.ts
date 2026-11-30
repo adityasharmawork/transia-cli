@@ -24,7 +24,8 @@ describe("planHooks", () => {
   });
 
   it("does not re-insert a hook when the component already has one", () => {
-    const src = `function A(){ const t = useTranslations(); return <p>Hello there</p>; }`;
+    // Reuse resolves the hook through the file's real next-intl import (R3).
+    const src = `import { useTranslations } from "next-intl";\nfunction A(){ const t = useTranslations(); return <p>Hello there</p>; }`;
     const starts = compPaths(src, ["Hello there"]);
     const plan = planHooks(src, starts, "next-intl");
     expect(plan.insertions.length).toBe(0);
