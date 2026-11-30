@@ -972,6 +972,9 @@ function runTok(child: any, allowTags: boolean, source = "", choices = false): R
 }
 
 interface JsxRun {
+  /** The children this run was built from (first child start .. last child end). */
+  regionStart: number;
+  regionEnd: number;
   role: "jsx-compound" | "jsx-rich";
   message: string;
   interpolations: NonNullable<Candidate["interpolations"]>;
@@ -1007,7 +1010,49 @@ function jsxRun(
   allowTags: boolean,
   choices = false,
 ): JsxRun | null {
+  return jsxRunOf(node?.children ?? [], source, icu, allowTags, choices);
+}
+
+/**
+ * When an element's children can't form ONE run because some child can't be
+ * part of a sentence (a block, a nested choice, a component), the stretches of
+ * children BETWEEN those separators may each still be a sentence:
+ *   <li><strong>{actor}</strong> deployed {n === 1 ? …} to production.<span>…</span></li>
+ * Returns one run per such stretch (the separators are visited on their own).
+ */
+function jsxSegmentRuns(
+  node: any,
+  source: string,
+  icu: boolean,
+  allowTags: boolean,
+  choices = false,
+): JsxRun[] {
   const children: any[] = node?.children ?? [];
+  const segments: any[][] = [[]];
+  let separated = false;
+  for (const child of children) {
+    if (runTok(child, allowTags, source, choices)) segments[segments.length - 1].push(child);
+    else {
+      separated = true;
+      segments.push([]);
+    }
+  }
+  if (!separated) return [];
+  const runs: JsxRun[] = [];
+  for (const seg of segments) {
+    const run = seg.length > 0 ? jsxRunOf(seg, source, icu, allowTags, choices) : null;
+    if (run) runs.push(run);
+  }
+  return runs;
+}
+
+function jsxRunOf(
+  children: any[],
+  source: string,
+  icu: boolean,
+  allowTags: boolean,
+  choices = false,
+): JsxRun | null {
   if (children.length === 0) return null;
 
   const toks: RunTok[] = [];
@@ -1173,6 +1218,8 @@ function jsxRun(
   }
 
   return {
+    regionStart: children[0].start,
+    regionEnd: children[children.length - 1].end,
     role: tagCount > 0 ? "jsx-rich" : "jsx-compound",
     message,
     interpolations,
@@ -1476,8 +1523,20 @@ export function recordCandidates(
     // and rich (with markup) are mutually exclusive by the element-child test.
     // Rich text (t.rich) is next-intl-only; i18next runs never include markup.
     const run = jsxRun(path.node, source, icu, richText, plural);
-    if (!run) return;
-    consumed.push(contentRegion(path.node));
+    if (run) {
+      consumed.push(contentRegion(path.node));
+      recordRun(run, path);
+      return;
+    }
+    // Sentences sharing the element with blocks that can't join them. Each claims
+    // only the span of its own children; the separators are visited normally.
+    for (const seg of jsxSegmentRuns(path.node, source, icu, richText, plural)) {
+      consumed.push([seg.regionStart, seg.regionEnd]);
+      recordRun(seg, path);
+    }
+  }
+
+  function recordRun(run: JsxRun, path: any): void {
     record(run.start, run.end, run.role, run.message, path, {
       interpolations: run.interpolations,
       ...(run.role === "jsx-rich" ? { richTags: run.richTags } : {}),

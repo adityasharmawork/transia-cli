@@ -135,3 +135,32 @@ describe("choice + markup in one sentence", () => {
     expect(() => icuParse(messages(jsx)[0])).not.toThrow();
   });
 });
+
+describe("a sentence that shares its element with other blocks", () => {
+  it("forms its own run around a block that can't join it (the ActivityFeed <li>)", () => {
+    const jsx = `<ul>{items.map((it: any) => (
+          <li key={it.id}>
+            <strong>{it.actor}</strong> deployed {it.files === 1 ? "1 file" : \`\${it.files} files\`} to production.
+            <span>{it.gender === "female" ? "She" : it.gender === "male" ? "He" : "They"} will be notified.</span>
+            <button>Undo</button>
+          </li>
+        ))}</ul>`;
+    const src = `export function C({ items }: any) {\n  return (\n    <div>\n      ${jsx}\n    </div>\n  );\n}\n`;
+    const out = recordCandidates(src, "C.tsx").map((c) => c.sanitized);
+    expect(out).toEqual([
+      "{count, plural, =1 {<strong>{actor}</strong> deployed 1 file to production.} other {<strong>{actor}</strong> deployed # files to production.}}",
+      "{gender, select, female {She will be notified.} male {He will be notified.} other {They will be notified.}}",
+      "Undo",
+    ]);
+    const hashes = new Set(recordCandidates(src, "C.tsx").map((c) => c.hash));
+    const applied = transformSource(src, "C.tsx", { knownHashes: hashes, format: "next-intl" }).output;
+    expect(() => babelParse(applied, { sourceType: "module", plugins: ["jsx", "typescript"] })).not.toThrow();
+    expect(applied).toContain("count: it.files");
+    expect(applied).toContain("actor: it.actor");
+  });
+
+  it("no regression: a separator between two halves of ONE sentence still falls back", () => {
+    const out = messages(`<p>Click {renderIcon()} to continue</p>`);
+    expect(out).toEqual(["Click", "to continue"]);
+  });
+});
