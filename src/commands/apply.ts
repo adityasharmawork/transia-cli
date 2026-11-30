@@ -1,6 +1,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { resolve, relative } from "node:path";
 import { execFileSync } from "node:child_process";
+import { runTypecheck, newDiagnostics, type TscDiagnostic } from "../transform/typecheck.js";
 import { glob } from "glob";
 import ora from "ora";
 import chalk from "chalk";
@@ -14,6 +15,7 @@ import {
   backupPathFor,
   buildEdit,
   safeWriteFile,
+  reparses,
   undoLatest,
   unifiedDiff,
 } from "../transform/safe-write.js";
@@ -205,19 +207,6 @@ export function transformSource(
   return { output, wrapped: keep.length + metaWrapped, skippedComponents: skipped };
 }
 
-function runTypecheck(projectRoot: string): boolean {
-  if (!existsSync(resolve(projectRoot, "tsconfig.json"))) return true; // nothing to check
-  try {
-    execFileSync("npx", ["tsc", "--noEmit"], {
-      cwd: projectRoot,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export async function applyCommand(
   projectRoot: string,
   options: ApplyOptions,
@@ -294,12 +283,14 @@ export async function applyCommand(
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
   const backupDir = resolve(applyBackupRoot(projectRoot), timestamp);
 
-  const applySpinner = ora("Applying translations to source files...").start();
+  // 1) Plan every file's change in memory (transforms are pure).
+  const applySpinner = ora("Planning changes to source files...").start();
   const modified: Array<{ file: string; count: number }> = [];
   const skippedFiles: string[] = [];
   const diffs: string[] = [];
   let totalWrapped = 0;
   let skippedComponentCount = 0;
+  const plans: Array<{ file: string; relPath: string; source: string; output: string; wrapped: number }> = [];
 
   for (const file of uniqueFiles) {
     const source = readFileSync(file, "utf-8");
@@ -325,51 +316,92 @@ export async function applyCommand(
 
     if (result.output === source) continue; // nothing to do / idempotent
 
-    if (options.dryRun) {
-      diffs.push(unifiedDiff(relPath, source, result.output));
-      modified.push({ file: relPath, count: result.wrapped });
-      totalWrapped += result.wrapped;
-      continue;
-    }
-
-    const backupPath = backupPathFor(projectRoot, backupDir, file);
-    if (backupPath === null) {
-      // Outside the project root (e.g. an include glob like ../shared/**): its
-      // backup would escape the backup set, so we refuse to rewrite it.
-      skippedFiles.push(relPath);
-      logger.warn(`Skipped ${relPath}: it is outside the project root, so it can't be backed up safely.`);
-      continue;
-    }
-    const outcome = safeWriteFile(file, result.output, { backupPath });
-    if (outcome === "written") {
-      modified.push({ file: relPath, count: result.wrapped });
-      totalWrapped += result.wrapped;
-    } else {
+    // The same bar as a real write, so --dry-run never promises a file the real
+    // run would refuse (audit BA-8).
+    if (!reparses(result.output)) {
       skippedFiles.push(relPath);
       logger.warn(`Skipped ${relPath}: the transform would not re-parse.`);
+      continue;
     }
+    plans.push({ file, relPath, source, output: result.output, wrapped: result.wrapped });
   }
-
   applySpinner.succeed(`Processed ${uniqueFiles.length} files`);
 
-  // Typecheck gate (on by default; skipped in dry-run or with --no-typecheck).
-  if (!options.dryRun && options.typecheck !== false && modified.length > 0) {
-    const tcSpinner = ora("Type-checking changed files...").start();
-    if (runTypecheck(projectRoot)) {
-      tcSpinner.succeed("Type check passed");
-    } else {
-      tcSpinner.fail("Type check failed");
-      // Undo THIS run's own set explicitly (never "the newest" — that could be a
-      // different set) and archive it (BA-7 / R2b review).
-      const { restored, skipped } = undoLatest(projectRoot, backupDir);
-      throw new TransiaError(
-        ExitCode.PARSE_ERROR,
-        `Type check failed after apply; restored ${restored} file(s) from backup` +
-          (skipped.length > 0
-            ? ` (left ${skipped.length} changed file(s) as-is: ${skipped.join(", ")})`
-            : "") +
-          `. Re-run with --no-typecheck to skip this gate.`,
-      );
+  if (options.dryRun) {
+    for (const plan of plans) {
+      diffs.push(unifiedDiff(plan.relPath, plan.source, plan.output));
+      modified.push({ file: plan.relPath, count: plan.wrapped });
+      totalWrapped += plan.wrapped;
+    }
+  } else {
+    // 2) Baseline: the type errors the project ALREADY has. Real repos often have
+    //    some; the gate must judge only what apply introduces (audit BA-6).
+    const gate = options.typecheck !== false && plans.length > 0;
+    let baseline: TscDiagnostic[] | null = null;
+    let gateSkipped: string | null = null;
+    if (gate) {
+      const tcSpinner = ora("Recording existing type errors...").start();
+      const run = runTypecheck(projectRoot);
+      if (run.status === "skipped") {
+        gateSkipped = run.reason;
+        tcSpinner.stop();
+      } else {
+        baseline = run.diagnostics;
+        tcSpinner.succeed(
+          baseline.length === 0 ? "Project type-checks cleanly" : `Project has ${baseline.length} existing type error(s)`,
+        );
+      }
+    }
+
+    // 3) Write (backup + strict re-parse per file).
+    for (const plan of plans) {
+      const backupPath = backupPathFor(projectRoot, backupDir, plan.file);
+      if (backupPath === null) {
+        // Outside the project root (e.g. an include glob like ../shared/**): its
+        // backup would escape the backup set, so we refuse to rewrite it.
+        skippedFiles.push(plan.relPath);
+        logger.warn(`Skipped ${plan.relPath}: it is outside the project root, so it can't be backed up safely.`);
+        continue;
+      }
+      const outcome = safeWriteFile(plan.file, plan.output, { backupPath });
+      if (outcome === "written") {
+        modified.push({ file: plan.relPath, count: plan.wrapped });
+        totalWrapped += plan.wrapped;
+      } else {
+        skippedFiles.push(plan.relPath);
+        logger.warn(`Skipped ${plan.relPath}: the transform would not re-parse.`);
+      }
+    }
+
+    // 4) Gate: only errors apply INTRODUCED roll back — and the user sees them (E2-12).
+    if (gateSkipped && modified.length > 0) {
+      logger.warn(`Skipped the type-check gate: ${gateSkipped}. Review the changes with \`git diff\`.`);
+    }
+    if (baseline && modified.length > 0) {
+      const tcSpinner = ora("Type-checking the changes...").start();
+      const after = runTypecheck(projectRoot);
+      const fresh = after.status === "ok" ? newDiagnostics(baseline, after.diagnostics) : [];
+      if (fresh.length === 0) {
+        tcSpinner.succeed(
+          "Type check passed" +
+            (baseline.length > 0 ? ` (${baseline.length} pre-existing error(s) ignored — not caused by apply)` : ""),
+        );
+      } else {
+        tcSpinner.fail(`Type check failed: apply introduced ${fresh.length} error(s)`);
+        for (const d of fresh.slice(0, 10)) console.log(chalk.red(`    ${d.text}`));
+        if (fresh.length > 10) console.log(chalk.dim(`    … and ${fresh.length - 10} more`));
+        // Undo THIS run's own set explicitly (never "the newest" — that could be a
+        // different set) and archive it (BA-7 / R2b review).
+        const { restored, skipped } = undoLatest(projectRoot, backupDir);
+        throw new TransiaError(
+          ExitCode.PARSE_ERROR,
+          `Type check failed after apply; restored ${restored} file(s) from backup` +
+            (skipped.length > 0
+              ? ` (left ${skipped.length} changed file(s) as-is: ${skipped.join(", ")})`
+              : "") +
+            `. First error: ${fresh[0].text}. Re-run with --no-typecheck to skip this gate.`,
+        );
+      }
     }
   }
 

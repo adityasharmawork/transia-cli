@@ -8,6 +8,7 @@ import { resolve, dirname, relative } from "node:path";
 import { createRequire } from "node:module";
 import { parse } from "@babel/parser";
 import { execFileSync } from "node:child_process";
+import { needsShell } from "../utils/spawn.js";
 import ora from "ora";
 import chalk from "chalk";
 import { loadConfig } from "../state/manager.js";
@@ -55,6 +56,7 @@ function runInstall(
         ? ["add", ...packages]
         : ["install", ...packages];
   execFileSync(cmd, args, {
+    shell: needsShell(cmd), // npm/pnpm/yarn are .cmd shims on Windows
     cwd: projectRoot,
     stdio: verbose ? "inherit" : "pipe",
   });

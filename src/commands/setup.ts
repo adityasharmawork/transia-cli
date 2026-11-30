@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { resolve, relative, dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
+import { needsShell } from "../utils/spawn.js";
 import ora from "ora";
 import chalk from "chalk";
 import { parse as parseModule } from "@babel/parser";
@@ -91,6 +92,7 @@ function runInstall(
         ? ["add", ...packages]
         : ["install", ...packages];
   execFileSync(cmd, args, {
+    shell: needsShell(cmd), // npm/pnpm/yarn are .cmd shims on Windows
     cwd: projectRoot,
     stdio: verbose ? "inherit" : "pipe",
   });
@@ -312,7 +314,7 @@ function hasPathAlias(projectRoot: string): boolean {
 function runNextBuild(projectRoot: string, pm: "pnpm" | "yarn" | "npm", verbose: boolean): boolean {
   const args = pm === "npm" ? ["run", "build"] : ["build"];
   try {
-    execFileSync(pm, args, { cwd: projectRoot, stdio: verbose ? "inherit" : "pipe" });
+    execFileSync(pm, args, { cwd: projectRoot, stdio: verbose ? "inherit" : "pipe", shell: needsShell(pm) });
     return true;
   } catch {
     return false;
