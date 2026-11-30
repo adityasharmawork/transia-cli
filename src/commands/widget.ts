@@ -4,13 +4,17 @@ import {
   writeFileSync,
   mkdirSync,
 } from "node:fs";
-import { resolve, dirname } from "node:path";
+import { resolve, dirname, relative } from "node:path";
+import { createRequire } from "node:module";
+import { parse } from "@babel/parser";
 import { execFileSync } from "node:child_process";
 import ora from "ora";
 import chalk from "chalk";
 import { loadConfig } from "../state/manager.js";
 import { logger } from "../utils/logger.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
+import { isValidLocale } from "../utils/locale.js";
+import { safeWriteFile } from "../transform/safe-write.js";
 
 interface WidgetOptions {
   verbose?: boolean;
@@ -71,37 +75,48 @@ function isInstalled(
   }
 }
 
-const LOCALE_REGEX = /^[a-z]{2}(-[A-Z]{2})?$/;
-
 function validateLocales(locales: string[]): void {
+  // Real BCP-47 (zh-Hant, es-419, fil) — the old /^[a-z]{2}(-[A-Z]{2})?$/ threw on
+  // locales the config itself accepts. (Also keeps the generated code injection-safe.)
   for (const locale of locales) {
-    if (!LOCALE_REGEX.test(locale)) {
+    if (!isValidLocale(locale) || !/^[A-Za-z0-9-]+$/.test(locale)) {
       throw new TransiaError(
         ExitCode.CONFIG_ERROR,
-        `Invalid locale "${locale}". Expected format: "en" or "en-US".`,
+        `Invalid locale "${locale}". Expected a BCP-47 tag like "en", "en-US" or "zh-Hant".`,
       );
     }
   }
 }
 
+export interface NextWidgetOptions {
+  /** Cookie mode (default) switches via the NEXT_LOCALE cookie; prefix mode via the URL. */
+  routing?: "cookie" | "prefix";
+  /** Prefix mode: relative import of setup's i18n/navigation module from the component. */
+  navigationImport?: string;
+}
+
 /**
- * Generate the TransiaLanguageSwitcher wrapper for Next.js (next-intl).
+ * Generate the TransiaLanguageSwitcher wrapper for Next.js (next-intl), matched
+ * to the routing mode (audit BS-4): it used to import useRouter/usePathname from
+ * "@/i18n/routing", which cookie mode never creates and prefix mode doesn't
+ * export them from — the documented setup → widget path failed to compile.
  */
-function generateNextIntlWidget(
+export function generateNextIntlWidget(
   locales: string[],
   publicKey?: string,
+  opts: NextWidgetOptions = {},
 ): string {
   validateLocales(locales);
   const localesList = locales.map((l) => `"${l}"`).join(", ");
-  const projectIdProp = publicKey
-    ? ` projectId="${publicKey}"`
-    : "";
-  return `"use client";
+  const projectIdProp = publicKey ? ` projectId=${JSON.stringify(publicKey)}` : "";
+
+  if (opts.routing === "prefix") {
+    return `"use client";
 
 import { TransiaWidget } from "transia-widget";
 import { createNextIntlProps } from "transia-widget/next-intl";
 import { useLocale } from "next-intl";
-import { useRouter, usePathname } from "@/i18n/routing";
+import { useRouter, usePathname } from "${opts.navigationImport ?? "../i18n/navigation"}";
 
 export function TransiaLanguageSwitcher() {
   const locale = useLocale();
@@ -119,6 +134,33 @@ export function TransiaLanguageSwitcher() {
   return <TransiaWidget {...widgetProps}${projectIdProp} showBranding />;
 }
 `;
+  }
+
+  // Cookie mode: the locale lives in the NEXT_LOCALE cookie that i18n/request
+  // reads — set it and re-render the server components.
+  return `"use client";
+
+import { TransiaWidget } from "transia-widget";
+import { createNextIntlProps } from "transia-widget/next-intl";
+import { useLocale } from "next-intl";
+import { useRouter } from "next/navigation";
+
+export function TransiaLanguageSwitcher() {
+  const locale = useLocale();
+  const router = useRouter();
+
+  const widgetProps = createNextIntlProps({
+    locales: [${localesList}],
+    currentLocale: locale,
+    onLocaleChange: (newLocale) => {
+      document.cookie = \`NEXT_LOCALE=\${newLocale}; path=/; max-age=31536000; samesite=lax\`;
+      router.refresh();
+    },
+  });
+
+  return <TransiaWidget {...widgetProps}${projectIdProp} showBranding />;
+}
+`;
 }
 
 /**
@@ -130,9 +172,7 @@ function generateI18nextWidget(
 ): string {
   validateLocales(locales);
   const localesList = locales.map((l) => `"${l}"`).join(", ");
-  const projectIdProp = publicKey
-    ? ` projectId="${publicKey}"`
-    : "";
+  const projectIdProp = publicKey ? ` projectId=${JSON.stringify(publicKey)}` : "";
   return `import { TransiaWidget } from "transia-widget";
 import { createI18nextProps } from "transia-widget/i18next";
 import { useTranslation } from "react-i18next";
@@ -151,16 +191,11 @@ export function TransiaLanguageSwitcher() {
 `;
 }
 
-/**
- * Find the layout file for Next.js projects.
- */
+/** The project's Next.js root/[locale] layout, if any (src/ and .js included). */
 function findNextLayout(projectRoot: string): string | null {
-  const candidates = [
-    "app/[locale]/layout.tsx",
-    "app/[locale]/layout.jsx",
-    "app/layout.tsx",
-    "app/layout.jsx",
-  ];
+  const candidates = ["src/app", "app"].flatMap((dir) =>
+    ["[locale]/layout", "layout"].flatMap((f) => [".tsx", ".jsx", ".js"].map((ext) => `${dir}/${f}${ext}`)),
+  );
   for (const name of candidates) {
     const full = resolve(projectRoot, name);
     if (existsSync(full)) return full;
@@ -172,12 +207,7 @@ function findNextLayout(projectRoot: string): string | null {
  * Find the root App component for React projects.
  */
 function findReactApp(projectRoot: string): string | null {
-  const candidates = [
-    "src/App.tsx",
-    "src/App.jsx",
-    "src/app.tsx",
-    "src/app.jsx",
-  ];
+  const candidates = ["src/App.tsx", "src/App.jsx", "src/App.js", "src/app.tsx", "src/app.jsx"];
   for (const name of candidates) {
     const full = resolve(projectRoot, name);
     if (existsSync(full)) return full;
@@ -185,108 +215,98 @@ function findReactApp(projectRoot: string): string | null {
   return null;
 }
 
+const traverse = createRequire(import.meta.url)("@babel/traverse").default ??
+  createRequire(import.meta.url)("@babel/traverse");
+
+const parseJsx = (source: string) =>
+  parse(source, { sourceType: "module", plugins: ["jsx", "typescript"] });
+
+export interface InjectResult {
+  output: string;
+  injected: boolean;
+  reason?: string;
+}
+
 /**
- * Inject the widget component import and usage into a layout/app file.
+ * Insert `import { TransiaLanguageSwitcher }` and `<TransiaLanguageSwitcher />`
+ * into a layout / App file, at AST positions (audit BS-5 — the old regex
+ * fallback put the element AFTER the returned root: adjacent JSX roots, a syntax
+ * error written to disk). Next.js: INSIDE <NextIntlClientProvider> — the widget's
+ * useLocale() needs that context (outside it, it throws). React: as the last
+ * child of the component's returned root element. The result must re-parse, or
+ * nothing changes. Pure.
  */
-function injectWidgetIntoFile(filePath: string): boolean {
-  const source = readFileSync(filePath, "utf-8");
-
-  // Check if already injected
-  if (source.includes("TransiaLanguageSwitcher")) {
-    logger.info("TransiaLanguageSwitcher already present in layout, skipping.");
-    return false;
+export function injectWidget(source: string, importPath: string, framework: "nextjs" | "react"): InjectResult {
+  let ast;
+  try {
+    ast = parseJsx(source);
+  } catch {
+    return { output: source, injected: false, reason: "the file doesn't parse" };
   }
-
-  // Determine relative import path for the widget component
-  const fileDir = dirname(filePath);
-  let importPath: string;
-
-  // Check for components directory at various levels
-  if (filePath.includes("/app/[locale]/")) {
-    importPath = "@/components/TransiaLanguageSwitcher";
-  } else if (filePath.includes("/app/")) {
-    importPath = "@/components/TransiaLanguageSwitcher";
-  } else if (filePath.includes("/src/")) {
-    importPath = "./components/TransiaLanguageSwitcher";
-  } else {
-    importPath = "./components/TransiaLanguageSwitcher";
+  let already = false;
+  let providerClose: number | null = null;
+  let rootClose: number | null = null;
+  let lastImportEnd = -1;
+  for (const node of ast.program.body as any[]) {
+    if (node.type === "ImportDeclaration") lastImportEnd = Math.max(lastImportEnd, node.end);
   }
-
-  let modified = source;
-
-  // Add import statement after the last import
-  const lines = modified.split("\n");
-  let lastImportIndex = -1;
-  for (let i = 0; i < lines.length; i++) {
-    if (
-      lines[i].startsWith("import ") ||
-      lines[i].startsWith("import{")
-    ) {
-      lastImportIndex = i;
-    }
-  }
-
-  const importLine = `import { TransiaLanguageSwitcher } from "${importPath}";`;
-
-  if (lastImportIndex >= 0) {
-    lines.splice(lastImportIndex + 1, 0, importLine);
-  } else {
-    lines.unshift(importLine);
-  }
-
-  modified = lines.join("\n");
-
-  // Inject the component before the closing </body>, </div>, or </main> tag
-  // Strategy: find the last closing tag of the main wrapper and inject before it
-  const injectionPatterns = [
-    // Before </body> (Next.js layout)
-    { find: /(\s*)<\/body>/, replace: `$1  <TransiaLanguageSwitcher />\n$1</body>` },
-    // Before the closing </div> of the main wrapper (common pattern)
-    { find: /(\s*)<\/div>\s*<\/ThemeProvider>/,
-      replace: `$1  <TransiaLanguageSwitcher />\n$1</div>\n$1</ThemeProvider>` },
-  ];
-
-  let injected = false;
-  for (const pattern of injectionPatterns) {
-    if (pattern.find.test(modified)) {
-      modified = modified.replace(pattern.find, pattern.replace);
-      injected = true;
-      break;
-    }
-  }
-
-  // Fallback: inject before the last return statement's closing parenthesis
-  if (!injected) {
-    // Find the return statement with JSX and inject before its last closing tag
-    const returnMatch = modified.match(/return\s*\(\s*\n?([\s\S]*)\);?\s*\}?\s*$/);
-    if (returnMatch) {
-      // Simple approach: add component before the last two closing lines
-      const lastCloseParen = modified.lastIndexOf(");");
-      if (lastCloseParen !== -1) {
-        // Find the line before the closing paren
-        const beforeClose = modified.lastIndexOf("\n", lastCloseParen);
-        if (beforeClose !== -1) {
-          const indent = modified.slice(beforeClose + 1, lastCloseParen).match(/^(\s*)/)?.[1] ?? "      ";
-          modified =
-            modified.slice(0, beforeClose) +
-            "\n" +
-            indent + "  <TransiaLanguageSwitcher />" +
-            modified.slice(beforeClose);
-          injected = true;
-        }
+  traverse(ast, {
+    JSXOpeningElement(p: any) {
+      if (p.node.name?.type === "JSXIdentifier" && p.node.name.name === "TransiaLanguageSwitcher") already = true;
+    },
+    JSXElement(p: any) {
+      const n = p.node;
+      if (providerClose === null && n.openingElement.name?.name === "NextIntlClientProvider" && n.closingElement) {
+        providerClose = n.closingElement.start;
       }
-    }
+    },
+    ReturnStatement(p: any) {
+      // The component's returned root: the first top-level `return <X>…</X>` of a function.
+      if (rootClose !== null) return;
+      let arg = p.node.argument;
+      while (arg?.type === "ParenthesizedExpression") arg = arg.expression;
+      if ((arg?.type === "JSXElement" && arg.closingElement) || arg?.type === "JSXFragment") {
+        rootClose = arg.type === "JSXFragment" ? arg.closingFragment.start : arg.closingElement.start;
+      }
+    },
+  });
+  if (already) return { output: source, injected: false, reason: "already present" };
+
+  const at = framework === "nextjs" ? providerClose : rootClose;
+  if (at === null) {
+    return {
+      output: source,
+      injected: false,
+      reason:
+        framework === "nextjs"
+          ? "no <NextIntlClientProvider> in the layout — run `transia setup` first"
+          : "couldn't find the component's returned root element",
+    };
   }
 
-  if (!injected) {
-    logger.warn(
-      "Could not auto-inject <TransiaLanguageSwitcher /> into layout. Please add it manually.",
-    );
-    return false;
-  }
+  const eol = source.includes("\r\n") ? "\r\n" : "\n";
+  const importLine = `import { TransiaLanguageSwitcher } from "${importPath}";`;
+  const directivesEnd = ((ast.program as any).directives ?? []).reduce((m: number, d: any) => Math.max(m, d.end), -1);
+  const importAfter = Math.max(lastImportEnd, directivesEnd);
+  const importPos = importAfter >= 0 ? importAfter : 0;
+  const importText = importAfter >= 0 ? `${eol}${importLine}` : `${importLine}${eol}`;
 
-  writeFileSync(filePath, modified, "utf-8");
-  return true;
+  // Edits applied back-to-front so earlier offsets stay valid.
+  let output = source.slice(0, at) + "<TransiaLanguageSwitcher />" + source.slice(at);
+  output = output.slice(0, importPos) + importText + output.slice(importPos);
+  try {
+    parseJsx(output);
+  } catch {
+    return { output: source, injected: false, reason: "the edit would not re-parse" };
+  }
+  return { output, injected: true };
+}
+
+/** A relative module specifier from `fromDir` to `toFile` (extension dropped). */
+function relativeImport(fromDir: string, toFile: string): string {
+  let rel = relative(fromDir, toFile).replace(/\\/g, "/").replace(/\.(tsx|jsx|ts|js)$/, "");
+  if (!rel.startsWith(".")) rel = `./${rel}`;
+  return rel;
 }
 
 export async function widgetCommand(
@@ -340,14 +360,29 @@ export async function widgetCommand(
 
   mkdirSync(componentsDir, { recursive: true });
 
-  const widgetPath = resolve(componentsDir, "TransiaLanguageSwitcher.tsx");
+  // A JavaScript project (no tsconfig) gets .jsx — a .tsx file there would make
+  // Next try to set up TypeScript.
+  const ext = existsSync(resolve(projectRoot, "tsconfig.json")) ? ".tsx" : ".jsx";
+  const widgetPath = resolve(componentsDir, `TransiaLanguageSwitcher${ext}`);
+  const navigationFile = ["ts", "tsx", "js", "jsx"]
+    .map((e) => resolve(projectRoot, "i18n", `navigation.${e}`))
+    .find((f) => existsSync(f));
+  if (config.output.format === "next-intl" && config.routing === "prefix" && !navigationFile) {
+    logger.warn("Prefix routing is configured but i18n/navigation.ts is missing — run `transia setup --seo` first.");
+  }
   if (!existsSync(widgetPath)) {
     const publicKey = (config as Record<string, unknown>).publicKey as
       | string
       | undefined;
     const widgetContent =
       config.output.format === "next-intl"
-        ? generateNextIntlWidget(allLocales, publicKey)
+        ? generateNextIntlWidget(allLocales, publicKey, {
+            routing: config.routing === "prefix" ? "prefix" : "cookie",
+            navigationImport: relativeImport(
+              componentsDir,
+              navigationFile ?? resolve(projectRoot, "i18n", "navigation.ts"),
+            ),
+          })
         : generateI18nextWidget(allLocales, publicKey);
 
     writeFileSync(widgetPath, widgetContent, "utf-8");
@@ -368,7 +403,20 @@ export async function widgetCommand(
 
   let injected = false;
   if (layoutFile) {
-    injected = injectWidgetIntoFile(layoutFile);
+    const source = readFileSync(layoutFile, "utf-8");
+    const result = injectWidget(source, relativeImport(dirname(layoutFile), widgetPath), framework);
+    if (result.injected) {
+      const backupPath = resolve(
+        projectRoot,
+        ".transia-backup",
+        "widget",
+        new Date().toISOString().replace(/[:.]/g, "-"),
+        relative(projectRoot, layoutFile),
+      );
+      injected = safeWriteFile(layoutFile, result.output, { backupPath }) === "written";
+    } else if (result.reason !== "already present") {
+      logger.warn(`Could not auto-inject <TransiaLanguageSwitcher />: ${result.reason}.`);
+    }
     if (injected) {
       spinner.succeed(
         `Injected <TransiaLanguageSwitcher /> into ${layoutFile.replace(projectRoot + "/", "")}`,

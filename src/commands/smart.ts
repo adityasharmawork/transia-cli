@@ -107,10 +107,9 @@ function detectWorkflowState(projectRoot: string): WorkflowState {
     }
 
     // 6. Widget
-    const widgetCandidates = [
-      resolve(projectRoot, "src", "components", "TransiaLanguageSwitcher.tsx"),
-      resolve(projectRoot, "components", "TransiaLanguageSwitcher.tsx"),
-    ];
+    const widgetCandidates = ["src/components", "components"].flatMap((d) =>
+      [".tsx", ".jsx"].map((ext) => resolve(projectRoot, d, `TransiaLanguageSwitcher${ext}`)),
+    );
     hasWidget = widgetCandidates.some((p) => existsSync(p));
 
     // 7. Has `apply` run? (source references a translation hook)
@@ -133,6 +132,8 @@ function detectWorkflowState(projectRoot: string): WorkflowState {
 export interface SmartOptions {
   /** Skip confirmations (CI / scripted). */
   yes?: boolean;
+  /** Internal: the user declined (or couldn't be asked about) the widget this run. */
+  skipWidget?: boolean;
 }
 
 export async function smartCommand(
@@ -259,14 +260,18 @@ export async function smartCommand(
     return smartCommand(projectRoot, options, depth + 1);
   }
 
-  // State 7: No widget yet — auto-run
-  if (!state.hasWidget && state.hasTranslations) {
-    console.log(
-      chalk.dim("  Adding the Transia language switcher widget..."),
-    );
-    console.log("");
-    await widgetCommand(projectRoot, {});
-    return smartCommand(projectRoot, options, depth + 1);
+  // State 7: No widget yet. It installs a package and rewrites the layout, so
+  // ask first (audit BS-5 — it used to run unattended, even in CI without
+  // --yes, contradicting the policy above). Declining moves on to State 8
+  // instead of looping back here.
+  if (!state.hasWidget && state.hasTranslations && !options.skipWidget) {
+    if (await ask("Add the Transia language switcher widget (installs transia-widget and edits your layout)?")) {
+      console.log(chalk.dim("  Adding the Transia language switcher widget..."));
+      console.log("");
+      await widgetCommand(projectRoot, {});
+      return smartCommand(projectRoot, options, depth + 1);
+    }
+    return smartCommand(projectRoot, { ...options, skipWidget: true }, depth + 1);
   }
 
   // State 8: translations + library + widget are in place. Only claim "fully
