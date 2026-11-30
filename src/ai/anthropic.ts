@@ -3,7 +3,8 @@ import type {
   TranslationRequest,
   TranslationResult,
 } from "./provider.js";
-import { buildPromptForRequest, parseTranslationJson, ResponseFormatError } from "./provider.js";
+import { buildPromptForRequest, parseReply, ResponseFormatError } from "./provider.js";
+import { TransiaError } from "../utils/errors.js";
 import { withRetry } from "../utils/retry.js";
 import { logger } from "../utils/logger.js";
 
@@ -12,13 +13,25 @@ const API_URL = "https://api.anthropic.com/v1/messages";
 /**
  * Room for a 50-string batch in verbose languages (4096 truncated real
  * batches); a truncated reply is still detected and the batch split (BT-7).
+ * Older / smaller models cap output lower: a 400 naming max_tokens steps down
+ * once to the cap the API reports (else 4096) and remembers it.
  */
 const MAX_OUTPUT_TOKENS = 16000;
+const FALLBACK_OUTPUT_TOKENS = 4096;
 
 export class AnthropicProvider implements AIProvider {
+  /** A 400 rejecting our max_tokens → the model's lower cap (once), else null. */
+  private lowerCapFrom(error: unknown): number | null {
+    if (this.maxTokens <= FALLBACK_OUTPUT_TOKENS) return null;
+    if (!(error instanceof TransiaError) || !/HTTP 400/.test(error.message) || !/max_tokens/i.test(error.message)) return null;
+    const reported = [...error.message.matchAll(/\b(\d{4,6})\b/g)].map((m) => Number(m[1])).filter((n) => n < this.maxTokens);
+    return reported.length > 0 ? Math.max(Math.min(...reported), 1024) : FALLBACK_OUTPUT_TOKENS;
+  }
+
   name = "anthropic";
   private apiKey: string;
   private model: string;
+  private maxTokens = MAX_OUTPUT_TOKENS;
 
   constructor(apiKey: string, model?: string) {
     this.apiKey = apiKey;
@@ -36,7 +49,7 @@ export class AnthropicProvider implements AIProvider {
       `Anthropic: Translating ${request.strings.length} strings to ${request.targetLocale} using ${this.model}`,
     );
 
-    const result = await withRetry(
+    const call = () => withRetry(
       (signal) =>
         fetch(API_URL, {
           signal,
@@ -48,7 +61,7 @@ export class AnthropicProvider implements AIProvider {
           },
           body: JSON.stringify({
             model: this.model,
-            max_tokens: MAX_OUTPUT_TOKENS,
+            max_tokens: this.maxTokens,
             system,
             messages: [{ role: "user", content: user }],
           }),
@@ -63,18 +76,32 @@ export class AnthropicProvider implements AIProvider {
       },
     );
 
+    let result: Awaited<ReturnType<typeof call>>;
+    try {
+      result = await call();
+    } catch (error) {
+      const cap = this.lowerCapFrom(error);
+      if (cap === null) throw error;
+      logger.debug(`Anthropic: ${this.model} caps output at ${cap} tokens — retrying with that limit`);
+      this.maxTokens = cap;
+      result = await call();
+    }
+
+    const tokens = (result.usage?.input_tokens ?? 0) + (result.usage?.output_tokens ?? 0);
     if (result.stop_reason === "max_tokens") {
-      throw new ResponseFormatError("Anthropic reply was truncated (max_tokens)");
+      throw new ResponseFormatError("Anthropic reply was truncated (max_tokens)", tokens);
     }
-    const content = result.content
-      ?.filter((b) => b.type === "text")
-      .map((b) => b.text ?? "")
-      .join("");
-    if (!content) {
-      throw new ResponseFormatError("Anthropic returned an empty response");
-    }
-    // Fences, a preamble or a trailing note are all tolerated (no greedy regex).
-    const translations = new Map(Object.entries(parseTranslationJson(content)));
+    // Fences, a preamble or a trailing note are all tolerated; the object with
+    // the requested keys wins (never an echo of the input).
+    const translations = parseReply(
+      result.content
+        ?.filter((b) => b.type === "text")
+        .map((b) => b.text ?? "")
+        .join(""),
+      request.strings.map((s) => s.key),
+      tokens,
+      "Anthropic",
+    );
 
     const tokensUsed =
       (result.usage?.input_tokens ?? 0) +

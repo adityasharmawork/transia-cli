@@ -28,3 +28,29 @@ describe("AnthropicProvider (BT-7)", () => {
     expect(out.translations.get("k1")).toBe("Hola");
   });
 });
+
+describe("R8a review — model output caps", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("#2 a model with a lower output cap: a 400 about max_tokens retries once with a lower cap", async () => {
+    let n = 0;
+    const bodies: any[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_u: string, init: any) => {
+        bodies.push(JSON.parse(init.body));
+        if (++n === 1)
+          return new Response(JSON.stringify({ error: { message: "max_tokens: 16000 > 4096, which is the maximum allowed number of output tokens for claude-3-haiku" } }), { status: 400 });
+        return new Response(JSON.stringify({ content: [{ type: "text", text: '{"k1":"Hola"}' }], stop_reason: "end_turn" }), { status: 200 });
+      }),
+    );
+    const out = await new AnthropicProvider("sk-test", "claude-3-haiku-20240307").translate(req);
+    expect(out.translations.get("k1")).toBe("Hola");
+    expect(bodies[1].max_tokens).toBeLessThanOrEqual(4096);
+  });
+  it("#3 a truncated reply still reports the tokens it cost", async () => {
+    vi.stubGlobal("fetch", reply({ content: [{ type: "text", text: '{"k1":"Hol' }], stop_reason: "max_tokens", usage: { input_tokens: 100, output_tokens: 16000 } }));
+    const err = await new AnthropicProvider("sk-test").translate(req).catch((e) => e);
+    expect(err).toBeInstanceOf(ResponseFormatError);
+    expect(err.tokensUsed).toBe(16100);
+  });
+});

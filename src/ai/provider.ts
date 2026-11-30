@@ -39,9 +39,12 @@ export function buildPromptForRequest(request: TranslationRequest): {
  * instead (audit BT-7).
  */
 export class ResponseFormatError extends Error {
-  constructor(message: string) {
+  /** Tokens the failed call still cost (billing/usage must count them). */
+  tokensUsed: number;
+  constructor(message: string, tokensUsed = 0) {
     super(message);
     this.name = "ResponseFormatError";
+    this.tokensUsed = tokensUsed;
   }
 }
 
@@ -63,22 +66,43 @@ function objectEnd(text: string, start: number): number {
   return -1;
 }
 
+/** The string entries of `obj`, or of a child object (`{"translations": {…}, "note": …}`). */
+function dictCandidates(obj: Record<string, unknown>): Array<Record<string, string>> {
+  const toStrings = (o: Record<string, unknown>) => {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(o)) if (typeof v === "string") out[k] = v;
+    return out;
+  };
+  const dicts = [toStrings(obj)];
+  for (const v of Object.values(obj)) {
+    if (v && typeof v === "object" && !Array.isArray(v)) dicts.push(toStrings(v as Record<string, unknown>));
+  }
+  return dicts;
+}
+
 /**
  * Parse a model's translation reply into `key -> string`. Tolerates what models
  * actually send: markdown fences, a preamble or trailing note (which may itself
- * mention `{name}` — so no greedy `{…}` regex), and one wrapper object
- * (`{"translations": {…}}`). Non-string values are dropped (the caller reports
- * them as missing). Throws ResponseFormatError when there is no usable object.
+ * mention `{name}`), and a wrapper object (`{"translations": {…}}`). When the
+ * reply holds several objects — an echo of the input, a format example — the
+ * one with the MOST of the requested keys wins, and the LAST on a tie (the
+ * answer follows the echo): an echoed English input must never be taken as the
+ * translation. Only top-level objects are considered, in one linear scan.
+ * Throws ResponseFormatError when no object carries any requested key.
  */
-export function parseTranslationJson(text: string): Record<string, string> {
+export function parseTranslationJson(text: string, expectedKeys?: string[]): Record<string, string> {
+  const expected = expectedKeys ? new Set(expectedKeys) : null;
   const candidates: string[] = [text.trim()];
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced) candidates.push(fenced[1].trim());
-  for (let i = text.indexOf("{"); i !== -1; i = text.indexOf("{", i + 1)) {
+  for (const m of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) candidates.push(m[1].trim());
+  for (let i = text.indexOf("{"); i !== -1; ) {
     const end = objectEnd(text, i);
-    if (end !== -1) candidates.push(text.slice(i, end));
+    if (end === -1) break; // unbalanced from here to the end (truncated / prose)
+    candidates.push(text.slice(i, end));
+    i = text.indexOf("{", end);
   }
 
+  let best: Record<string, string> | null = null;
+  let bestScore = 0;
   for (const candidate of candidates) {
     let parsed: unknown;
     try {
@@ -87,16 +111,36 @@ export function parseTranslationJson(text: string): Record<string, string> {
       continue;
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-    let obj = parsed as Record<string, unknown>;
-    const keys = Object.keys(obj);
-    if (keys.length === 1 && obj[keys[0]] && typeof obj[keys[0]] === "object" && !Array.isArray(obj[keys[0]])) {
-      obj = obj[keys[0]] as Record<string, unknown>; // {"translations": {…}}
+    for (const dict of dictCandidates(parsed as Record<string, unknown>)) {
+      const keys = Object.keys(dict);
+      const score = expected ? keys.filter((k) => expected.has(k)).length : keys.length;
+      if (score > 0 && score >= bestScore) {
+        best = dict;
+        bestScore = score;
+      }
     }
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(obj)) if (typeof v === "string") out[k] = v;
-    if (Object.keys(out).length > 0) return out;
   }
-  throw new ResponseFormatError("The model's reply didn't contain a translation JSON object");
+  if (!best) throw new ResponseFormatError("The model's reply didn't contain a translation JSON object");
+  return best;
+}
+
+/**
+ * The shared tail of every provider: a missing body or an unparseable one is a
+ * ResponseFormatError that still carries what the call cost.
+ */
+export function parseReply(
+  content: string | undefined,
+  expectedKeys: string[],
+  tokensUsed: number,
+  label: string,
+): Map<string, string> {
+  if (!content) throw new ResponseFormatError(`${label} returned an empty response`, tokensUsed);
+  try {
+    return new Map(Object.entries(parseTranslationJson(content, expectedKeys)));
+  } catch (error) {
+    if (error instanceof ResponseFormatError) error.tokensUsed = tokensUsed;
+    throw error;
+  }
 }
 
 export interface TranslationResult {

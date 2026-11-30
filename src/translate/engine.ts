@@ -43,6 +43,12 @@ export interface TranslateLocaleOptions {
 }
 
 export const DEFAULT_BATCH_SIZE = 50;
+/**
+ * How many times a batch may be halved after malformed replies (50 → 25 → 13 → 7).
+ * A model that answers in prose every time costs at most 1+2+4+8 requests per
+ * batch, not ~99 (one per string).
+ */
+const MAX_SPLIT_DEPTH = 3;
 
 /**
  * Translate `entries` into one locale.
@@ -65,7 +71,7 @@ export async function translateLocale(
   const out: LocaleOutcome = { translated: [], rejected: [], dropped: [], failed: 0, errors: [], tokens: 0 };
   const batchSize = opts.batchSize ?? DEFAULT_BATCH_SIZE;
 
-  const run = async (batch: EngineEntry[], askedAgain: boolean): Promise<void> => {
+  const run = async (batch: EngineEntry[], askedAgain: boolean, depth = 0): Promise<void> => {
     const keyed = batch.map((e, i) => ({ key: `k${i + 1}`, entry: e }));
     let translations: Map<string, string>;
     try {
@@ -77,11 +83,13 @@ export async function translateLocale(
       translations = result.translations;
     } catch (error) {
       if (error instanceof TransiaError && error.code === ExitCode.AUTH_ERROR) throw error;
-      if (error instanceof ResponseFormatError && batch.length > 1) {
+      // A malformed reply still cost tokens (often the most: a truncated one).
+      if (error instanceof ResponseFormatError) out.tokens += error.tokensUsed;
+      if (error instanceof ResponseFormatError && batch.length > 1 && depth < MAX_SPLIT_DEPTH) {
         logger.debug(`${base.targetLocale}: ${error.message} — splitting a batch of ${batch.length}`);
         const mid = Math.ceil(batch.length / 2);
-        await run(batch.slice(0, mid), askedAgain);
-        await run(batch.slice(mid), askedAgain);
+        await run(batch.slice(0, mid), askedAgain, depth + 1);
+        await run(batch.slice(mid), askedAgain, depth + 1);
         return;
       }
       out.failed += batch.length;
@@ -106,7 +114,7 @@ export async function translateLocale(
     if (missing.length === 0) return;
     if (!askedAgain) {
       logger.debug(`${base.targetLocale}: the model left out ${missing.length} string(s) — asking again`);
-      await run(missing, true);
+      await run(missing, true, depth);
       return;
     }
     out.dropped.push(...missing.map((e) => e.source));

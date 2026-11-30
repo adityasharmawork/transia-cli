@@ -92,3 +92,24 @@ describe("translateLocale", () => {
     expect(out.rejected).toEqual([{ source: "a.tsx:1", reason: "missing {name}" }]);
   });
 });
+
+describe("R8a review — engine", () => {
+  it("#3 tokens spent on a malformed reply are counted", async () => {
+    const p = fakeProvider((req) => {
+      if (req.strings.length > 1) {
+        const e = new ResponseFormatError("truncated");
+        (e as any).tokensUsed = 500;
+        return e;
+      }
+      return echo(req);
+    });
+    const out = await translateLocale(p, entries(2), base, { validate: ok });
+    expect(out.tokens).toBe(500 + 10 + 10);
+  });
+  it("#7 a model that always answers in prose doesn't explode into dozens of requests", async () => {
+    const p = fakeProvider(() => new ResponseFormatError("no JSON"));
+    const out = await translateLocale(p, entries(50), base, { validate: ok });
+    expect(out.failed).toBe(50);
+    expect(p.calls.length).toBeLessThanOrEqual(15);
+  });
+});

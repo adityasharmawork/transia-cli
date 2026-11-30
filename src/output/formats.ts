@@ -132,6 +132,7 @@ export function writeMergedCatalogs(
     prune: opts.prune,
     liveKeys,
     isOwnedKey,
+    overwrite: opts.overwrite,
   });
 
   const out: OutputFile[] = [];

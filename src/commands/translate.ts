@@ -184,11 +184,12 @@ export async function translateCommand(
 
     // BT-8: state is git-ignored, so a fresh clone / CI starts empty. Reuse what
     // the committed catalogs already hold instead of paying to re-translate it.
-    const seeded = options.force
-      ? 0
+    const seed = options.force
+      ? { adopted: 0, replace: new Map<string, Set<string>>() }
       : seedFromCatalogs(projectRoot, config, state, allExtracted, targetLocales, (original, value, locale) =>
           validateFor(original, value, locale).valid,
         );
+    const seeded = seed.adopted;
     if (seeded > 0) {
       logger.info(`Reused ${seeded} translation(s) already in ${config.output.path}/ — no API cost.`);
     }
@@ -212,6 +213,7 @@ export async function translateCommand(
         chalk.green("All strings are already translated. Nothing to do."),
       );
       if (options.dryRun) return; // a dry run never writes (or prunes) anything
+      if (process.exitCode === ExitCode.PARTIAL_ERROR) process.exitCode = undefined; // nothing left over now
       if (seeded > 0) saveState(projectRoot, state);
       // Merge current state into the existing catalogs (non-destructive).
       const written = writeMergedCatalogs(projectRoot, state, config, targetLocales, {
@@ -219,6 +221,7 @@ export async function translateCommand(
         prune,
         live,
         referenced: referencedKeys,
+        overwrite: seed.replace,
       });
       pruneStateAndSave();
       logger.info(
@@ -324,6 +327,7 @@ export async function translateCommand(
       prune,
       live,
       referenced: referencedKeys,
+      overwrite: seed.replace, // committed values the validator rejected → replaced
     });
     pruneStateAndSave();
 
@@ -385,12 +389,17 @@ export async function translateCommand(
     // Anything left untranslated is a partial run — scripts and CI must see it.
     if (leftOver > 0) {
       process.exitCode = ExitCode.PARTIAL_ERROR;
+    } else if (process.exitCode === ExitCode.PARTIAL_ERROR) {
+      process.exitCode = undefined; // an earlier pass (smart mode) left it; this one finished
     }
 
     // Usage (best-effort): one report per locale with THAT locale's numbers (BT-6).
+    // The server attributes a log to a project only via its API key (written to
+    // .env.local by init, loaded with the provider keys) — without it, it's dropped.
     for (const [locale, o] of outcomes) {
-      if (o.translated.length === 0) continue;
+      if (o.translated.length === 0 && o.tokens === 0) continue; // nothing spent
       await logUsage({
+        projectApiKey: process.env.TRANSIA_PROJECT_API_KEY || undefined,
         stringsTranslated: o.translated.length,
         tokensUsed: o.tokens,
         provider: providerName,

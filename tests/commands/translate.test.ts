@@ -124,3 +124,37 @@ describe("translate — per-locale truth (R8)", () => {
     expect(process.exitCode).toBe(ExitCode.PARTIAL_ERROR);
   });
 });
+
+describe("R8a review — command", () => {
+  it("#4 usage carries the project API key (the server discards logs without it)", async () => {
+    process.env.TRANSIA_PROJECT_API_KEY = "trn_proj_test";
+    try {
+      await translateCommand(root, {});
+      expect(vi.mocked(logUsage).mock.calls[0][0]).toMatchObject({ projectApiKey: "trn_proj_test" });
+    } finally {
+      delete process.env.TRANSIA_PROJECT_API_KEY;
+    }
+  });
+
+  it("#5 a catalog value the validator rejects is REPLACED by the paid re-translation", async () => {
+    mkdirSync(join(root, "locales"), { recursive: true });
+    await translateCommand(root, {});
+    const es = JSON.parse(readFileSync(join(root, "locales", "es.json"), "utf8"));
+    const key = Object.keys(es).find((k) => es[k].includes("Welcome home"))!;
+    es[key] = "Bienvenido {roto"; // broken ICU left in the committed catalog
+    writeFileSync(join(root, "locales", "es.json"), JSON.stringify(es));
+    unlinkSync(join(root, ".transia-state.json"));
+    await translateCommand(root, {});
+    const after = JSON.parse(readFileSync(join(root, "locales", "es.json"), "utf8"));
+    expect(after[key]).toBe("[es] Welcome home");
+  });
+
+  it("#9 a complete run after a partial one leaves no stale non-zero exit code", async () => {
+    behaviour.drop = (_r, _k, original) => original === "Get started";
+    await translateCommand(root, {});
+    expect(process.exitCode).toBe(ExitCode.PARTIAL_ERROR);
+    behaviour.drop = undefined;
+    await translateCommand(root, {});
+    expect(process.exitCode ?? 0).toBe(0);
+  });
+});

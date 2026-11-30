@@ -3,7 +3,7 @@ import type {
   TranslationRequest,
   TranslationResult,
 } from "./provider.js";
-import { buildPromptForRequest, parseTranslationJson, ResponseFormatError } from "./provider.js";
+import { buildPromptForRequest, parseReply, ResponseFormatError } from "./provider.js";
 import { withRetry } from "../utils/retry.js";
 import { logger } from "../utils/logger.js";
 
@@ -60,21 +60,23 @@ export class OpenAIProvider implements AIProvider {
     );
 
     const choice = result.choices?.[0];
+    const tokensUsed = result.usage?.total_tokens ?? 0;
     // Cut off at the output-token limit: the JSON is incomplete → split the batch.
     if (choice?.finish_reason === "length") {
-      throw new ResponseFormatError("OpenAI reply was truncated (output token limit)");
+      throw new ResponseFormatError("OpenAI reply was truncated (output token limit)", tokensUsed);
     }
-    const content = choice?.message?.content;
-    if (!content) {
-      throw new ResponseFormatError("OpenAI returned an empty response");
-    }
-    const translations = new Map(Object.entries(parseTranslationJson(content)));
+    const translations = parseReply(
+      choice?.message?.content,
+      request.strings.map((s) => s.key),
+      tokensUsed,
+      "OpenAI",
+    );
 
     return {
       translations,
       provider: this.name,
       model: this.model,
-      tokensUsed: result.usage?.total_tokens ?? 0,
+      tokensUsed,
     };
   }
 }

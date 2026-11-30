@@ -3,7 +3,7 @@ import type {
   TranslationRequest,
   TranslationResult,
 } from "./provider.js";
-import { buildPromptForRequest, parseTranslationJson, ResponseFormatError } from "./provider.js";
+import { buildPromptForRequest, parseReply, ResponseFormatError } from "./provider.js";
 import { withRetry } from "../utils/retry.js";
 import { logger } from "../utils/logger.js";
 
@@ -75,21 +75,23 @@ export class GeminiProvider implements AIProvider {
     );
 
     const candidate = result.candidates?.[0];
+    const tokensUsed = result.usageMetadata?.totalTokenCount ?? 0;
     // Cut off at the output-token limit: the JSON is incomplete → split the batch.
     if (candidate?.finishReason === "MAX_TOKENS") {
-      throw new ResponseFormatError("Gemini reply was truncated (output token limit)");
+      throw new ResponseFormatError("Gemini reply was truncated (output token limit)", tokensUsed);
     }
-    const content = candidate?.content?.parts?.map((p) => p.text ?? "").join("");
-    if (!content) {
-      throw new ResponseFormatError("Gemini returned an empty response");
-    }
-    const translations = new Map(Object.entries(parseTranslationJson(content)));
+    const translations = parseReply(
+      candidate?.content?.parts?.map((p) => p.text ?? "").join(""),
+      request.strings.map((s) => s.key),
+      tokensUsed,
+      "Gemini",
+    );
 
     return {
       translations,
       provider: this.name,
       model: this.model,
-      tokensUsed: result.usageMetadata?.totalTokenCount ?? 0,
+      tokensUsed,
     };
   }
 }
