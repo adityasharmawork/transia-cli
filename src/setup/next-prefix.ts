@@ -11,7 +11,7 @@ import { parse } from "@babel/parser";
 import { createRequire } from "node:module";
 import { buildEdit, type Insertion, type Edit } from "../transform/safe-write.js";
 import { planImports } from "../transform/hooks.js";
-import { HTML_DIR_ATTR } from "./next-cookie.js";
+import { HTML_DIR_ATTR, isHardCodedDir } from "./next-cookie.js";
 
 const require = createRequire(import.meta.url);
 const traverse = require("@babel/traverse").default ?? require("@babel/traverse");
@@ -476,10 +476,10 @@ export function transformLayoutForPrefix(
   const dirAttr = htmlOpen.attributes?.find(
     (a: any) => a.type === "JSXAttribute" && a.name?.name === "dir",
   );
-  if (dirAttr) {
-    edits.push({ start: dirAttr.start, end: dirAttr.end, replacement: HTML_DIR_ATTR });
-  } else {
+  if (!dirAttr) {
     insertions.push({ pos: htmlOpen.end - 1, text: ` ${HTML_DIR_ATTR}` });
+  } else if (isHardCodedDir(dirAttr)) {
+    edits.push({ start: dirAttr.start, end: dirAttr.end, replacement: HTML_DIR_ATTR });
   }
 
   // Wrap <body> children in the provider.

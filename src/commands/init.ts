@@ -42,8 +42,20 @@ export function detectDirs(projectRoot: string): string[] {
   return dirs;
 }
 
-/** .gitignore patterns that already cover `.env.local`. */
-const ENV_LOCAL_COVERED = /^\s*(\.env\.local|\.env\*\.local|\.env\*|\*\.local|\.env\.\*)\s*$/m;
+/** .gitignore patterns that cover `.env.local` (leading whitespace is significant in gitignore). */
+const ENV_LOCAL_PATTERN = /^\/?(\.env\.local|\.env\*\.local|\.env\*|\*\.local|\.env\.\*)\s*$/;
+/** A negation that re-includes it (`!.env.local`, `!.env*.local`). */
+const ENV_LOCAL_NEGATION = /^!\/?\.env(\*|\.local|\*\.local)\s*$/;
+
+/** Is `.env.local` ignored? The LAST matching line wins, like git. */
+function envLocalIgnored(content: string): boolean {
+  let ignored = false;
+  for (const raw of content.split(/\r?\n/)) {
+    if (ENV_LOCAL_PATTERN.test(raw)) ignored = true;
+    else if (ENV_LOCAL_NEGATION.test(raw)) ignored = false;
+  }
+  return ignored;
+}
 
 /**
  * Entries init must add to .gitignore (`existing` = its content, or null if
@@ -54,7 +66,7 @@ const ENV_LOCAL_COVERED = /^\s*(\.env\.local|\.env\*\.local|\.env\*|\*\.local|\.
 export function gitignoreAdditions(existing: string | null, opts: { wroteSecret: boolean }): string[] {
   const content = existing ?? "";
   const entries: string[] = [];
-  if (opts.wroteSecret && !ENV_LOCAL_COVERED.test(content)) entries.push(".env.local");
+  if (opts.wroteSecret && !envLocalIgnored(content)) entries.push(".env.local");
   if (!content.includes(".transia-state.json")) entries.push(".transia-state.json");
   if (!content.includes(".transia-state.json.bak")) entries.push(".transia-state.json.bak");
   return entries;

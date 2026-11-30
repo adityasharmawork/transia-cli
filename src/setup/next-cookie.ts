@@ -181,10 +181,10 @@ export function wrapLayoutForNextIntl(source: string): LayoutWrapResult {
   const dirAttr = htmlOpen.attributes?.find(
     (a: any) => a.type === "JSXAttribute" && a.name?.name === "dir",
   );
-  if (dirAttr) {
-    edits.push({ start: dirAttr.start, end: dirAttr.end, replacement: HTML_DIR_ATTR });
-  } else {
+  if (!dirAttr) {
     insertions.push({ pos: htmlOpen.end - 1, text: ` ${HTML_DIR_ATTR}` });
+  } else if (isHardCodedDir(dirAttr)) {
+    edits.push({ start: dirAttr.start, end: dirAttr.end, replacement: HTML_DIR_ATTR });
   }
 
   // Wrap the <body> children in the provider.
@@ -267,11 +267,18 @@ function unwrapTs(node: any): any {
  */
 /**
  * `<html dir>` from the active locale (audit E2-8): setup only set `lang`, so
- * Arabic/Hebrew/Persian/Urdu pages rendered left-to-right. Inline (no import),
- * so it works whatever the project's path aliases are.
+ * Arabic/Hebrew/Persian/Urdu pages rendered left-to-right. Decided by the
+ * locale's SCRIPT (likely-subtags maximization), so ku-Arab / pa-Arab / ks / pnb
+ * are RTL and sd-Deva is LTR — a language list gets those wrong. Inline (no
+ * import, works with any path aliases); an invalid tag falls back to "ltr".
  */
 export const HTML_DIR_ATTR =
-  'dir={/^(ar|he|iw|fa|ur|ps|sd|ug|yi|dv|ckb|syr)(-|$)/i.test(locale) ? "rtl" : "ltr"}';
+  'dir={(() => { try { return ["Arab", "Hebr", "Thaa", "Syrc", "Adlm", "Nkoo", "Rohg", "Mand", "Samr"].includes(new Intl.Locale(locale).maximize().script ?? "") ? "rtl" : "ltr"; } catch { return "ltr"; } })()}';
+
+/** Replace a HARD-CODED dir (dir="ltr"); a computed dir={…} is the user's — keep it. */
+export function isHardCodedDir(attr: any): boolean {
+  return attr?.value?.type === "StringLiteral";
+}
 
 export function addNextIntlPlugin(source: string): {
   output: string;

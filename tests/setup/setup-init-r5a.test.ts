@@ -28,7 +28,7 @@ describe("BS-3 next.config: CommonJS gets require(), not an ESM import", () => {
 });
 
 describe("E2-8 RTL: <html> gets dir from the locale", () => {
-  const RTL = /dir=\{\/\^\(ar\|/;
+  const RTL = /dir=\{\(\(\) => \{ try \{ return \["Arab"/;
   it("cookie-mode layout wrap adds dir, replacing a hard-coded one", () => {
     const out = wrapLayoutForNextIntl(
       `export default function RootLayout({ children }: { children: React.ReactNode }) {\n  return (\n    <html lang="en" dir="ltr">\n      <body>{children}</body>\n    </html>\n  );\n}\n`,
@@ -75,5 +75,32 @@ describe("BS-8 the project API key in .env.local is always git-ignored", () => {
     for (const existing of [".env*.local\n", ".env*\n", "*.local\n", ".env.local\n"]) {
       expect(gitignoreAdditions(existing + ".transia-state.json\n.transia-state.json.bak\n", { wroteSecret: true })).toEqual([]);
     }
+  });
+});
+
+describe("R5a review", () => {
+  it("#1 dir comes from the locale's SCRIPT (ku-Arab/pa-Arab/ks → rtl, sd-Deva → ltr)", () => {
+    const out = wrapLayoutForNextIntl(
+      `export default function RootLayout({ children }: { children: React.ReactNode }) {\n  return (<html><body>{children}</body></html>);\n}\n`,
+    ).output;
+    const m = out.match(/dir=\{([\s\S]*?)\}>/);
+    expect(m).not.toBeNull();
+    // Evaluate the generated expression for a range of locales.
+    const dirFor = new Function("locale", `return (${m![1]});`) as (l: string) => string;
+    for (const l of ["ar", "he", "fa", "ur", "ku-Arab", "pa-Arab", "ks", "pnb", "ckb", "dv"]) expect(dirFor(l), l).toBe("rtl");
+    for (const l of ["en", "de", "ja", "sd-Deva", "pa", "zh-Hant", "not a locale!!"]) expect(dirFor(l), l).toBe("ltr");
+  });
+
+  it("#2 a computed dir={…} is kept; only a hard-coded dir=\"…\" is replaced", () => {
+    const out = wrapLayoutForNextIntl(
+      `const direction = "ltr";\nexport default function RootLayout({ children }: { children: React.ReactNode }) {\n  return (<html dir={direction}><body>{children}</body></html>);\n}\n`,
+    ).output;
+    expect(out).toContain("dir={direction}");
+    expect((out.match(/\bdir=/g) ?? []).length).toBe(1);
+  });
+
+  it("#3 a later !.env.local negation, or an indented pattern, does not count as covered", () => {
+    expect(gitignoreAdditions(".env*\n!.env.local\n", { wroteSecret: true })).toContain(".env.local");
+    expect(gitignoreAdditions("  .env.local\n", { wroteSecret: true })).toContain(".env.local");
   });
 });

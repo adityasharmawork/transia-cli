@@ -847,8 +847,10 @@ function findRootLayout(projectRoot: string): string | null {
   const candidates = [
     "src/app/layout.tsx",
     "src/app/layout.jsx",
+    "src/app/layout.js", // create-next-app --js (R5a review)
     "app/layout.tsx",
     "app/layout.jsx",
+    "app/layout.js",
   ];
   for (const name of candidates) {
     const full = resolve(projectRoot, name);
