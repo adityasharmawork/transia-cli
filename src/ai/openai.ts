@@ -3,7 +3,7 @@ import type {
   TranslationRequest,
   TranslationResult,
 } from "./provider.js";
-import { buildPromptForRequest } from "./provider.js";
+import { buildPromptForRequest, parseTranslationJson, ResponseFormatError } from "./provider.js";
 import { withRetry } from "../utils/retry.js";
 import { logger } from "../utils/logger.js";
 
@@ -53,30 +53,22 @@ export class OpenAIProvider implements AIProvider {
       async (response) => {
         const data = await response.json();
         return data as {
-          choices: Array<{ message: { content: string } }>;
+          choices: Array<{ message: { content: string }; finish_reason?: string }>;
           usage?: { total_tokens: number };
         };
       },
     );
 
-    const content = result.choices?.[0]?.message?.content;
+    const choice = result.choices?.[0];
+    // Cut off at the output-token limit: the JSON is incomplete → split the batch.
+    if (choice?.finish_reason === "length") {
+      throw new ResponseFormatError("OpenAI reply was truncated (output token limit)");
+    }
+    const content = choice?.message?.content;
     if (!content) {
-      throw new Error("OpenAI returned empty response");
+      throw new ResponseFormatError("OpenAI returned an empty response");
     }
-
-    let parsed: Record<string, string>;
-    try {
-      parsed = JSON.parse(content) as Record<string, string>;
-    } catch {
-      throw new Error("OpenAI returned invalid JSON in translation response");
-    }
-
-    const translations = new Map<string, string>();
-    for (const [key, value] of Object.entries(parsed)) {
-      if (typeof value === "string") {
-        translations.set(key, value);
-      }
-    }
+    const translations = new Map(Object.entries(parseTranslationJson(content)));
 
     return {
       translations,

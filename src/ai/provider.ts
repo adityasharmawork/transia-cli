@@ -32,6 +32,73 @@ export function buildPromptForRequest(request: TranslationRequest): {
   });
 }
 
+/**
+ * The model answered, but not with a complete, parseable translation object —
+ * truncated (output-token limit), malformed JSON, or no JSON at all. Retrying
+ * the same batch tends to fail the same way, so the caller SPLITS the batch
+ * instead (audit BT-7).
+ */
+export class ResponseFormatError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ResponseFormatError";
+  }
+}
+
+/** The end index (exclusive) of the balanced JSON object starting at `start`, string-aware. */
+function objectEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      if (c === "\\") i++;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') inString = true;
+    else if (c === "{") depth++;
+    else if (c === "}" && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+
+/**
+ * Parse a model's translation reply into `key -> string`. Tolerates what models
+ * actually send: markdown fences, a preamble or trailing note (which may itself
+ * mention `{name}` — so no greedy `{…}` regex), and one wrapper object
+ * (`{"translations": {…}}`). Non-string values are dropped (the caller reports
+ * them as missing). Throws ResponseFormatError when there is no usable object.
+ */
+export function parseTranslationJson(text: string): Record<string, string> {
+  const candidates: string[] = [text.trim()];
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) candidates.push(fenced[1].trim());
+  for (let i = text.indexOf("{"); i !== -1; i = text.indexOf("{", i + 1)) {
+    const end = objectEnd(text, i);
+    if (end !== -1) candidates.push(text.slice(i, end));
+  }
+
+  for (const candidate of candidates) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(candidate);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+    let obj = parsed as Record<string, unknown>;
+    const keys = Object.keys(obj);
+    if (keys.length === 1 && obj[keys[0]] && typeof obj[keys[0]] === "object" && !Array.isArray(obj[keys[0]])) {
+      obj = obj[keys[0]] as Record<string, unknown>; // {"translations": {…}}
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(obj)) if (typeof v === "string") out[k] = v;
+    if (Object.keys(out).length > 0) return out;
+  }
+  throw new ResponseFormatError("The model's reply didn't contain a translation JSON object");
+}
+
 export interface TranslationResult {
   translations: Map<string, string>; // key → translated string
   provider: string;

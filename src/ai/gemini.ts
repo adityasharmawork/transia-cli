@@ -3,7 +3,7 @@ import type {
   TranslationRequest,
   TranslationResult,
 } from "./provider.js";
-import { buildPromptForRequest } from "./provider.js";
+import { buildPromptForRequest, parseTranslationJson, ResponseFormatError } from "./provider.js";
 import { withRetry } from "../utils/retry.js";
 import { logger } from "../utils/logger.js";
 
@@ -65,6 +65,7 @@ export class GeminiProvider implements AIProvider {
         return data as {
           candidates?: Array<{
             content?: { parts?: Array<{ text?: string }> };
+            finishReason?: string;
           }>;
           usageMetadata?: {
             totalTokenCount?: number;
@@ -73,24 +74,16 @@ export class GeminiProvider implements AIProvider {
       },
     );
 
-    const content = result.candidates?.[0]?.content?.parts?.[0]?.text;
+    const candidate = result.candidates?.[0];
+    // Cut off at the output-token limit: the JSON is incomplete → split the batch.
+    if (candidate?.finishReason === "MAX_TOKENS") {
+      throw new ResponseFormatError("Gemini reply was truncated (output token limit)");
+    }
+    const content = candidate?.content?.parts?.map((p) => p.text ?? "").join("");
     if (!content) {
-      throw new Error("Gemini returned empty response");
+      throw new ResponseFormatError("Gemini returned an empty response");
     }
-
-    let parsed: Record<string, string>;
-    try {
-      parsed = JSON.parse(content) as Record<string, string>;
-    } catch {
-      throw new Error("Gemini returned invalid JSON in translation response");
-    }
-
-    const translations = new Map<string, string>();
-    for (const [key, value] of Object.entries(parsed)) {
-      if (typeof value === "string") {
-        translations.set(key, value);
-      }
-    }
+    const translations = new Map(Object.entries(parseTranslationJson(content)));
 
     return {
       translations,

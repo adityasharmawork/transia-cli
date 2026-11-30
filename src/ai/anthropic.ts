@@ -3,12 +3,17 @@ import type {
   TranslationRequest,
   TranslationResult,
 } from "./provider.js";
-import { buildPromptForRequest } from "./provider.js";
+import { buildPromptForRequest, parseTranslationJson, ResponseFormatError } from "./provider.js";
 import { withRetry } from "../utils/retry.js";
 import { logger } from "../utils/logger.js";
 
 const DEFAULT_MODEL = "claude-sonnet-4-5-20250929";
 const API_URL = "https://api.anthropic.com/v1/messages";
+/**
+ * Room for a 50-string batch in verbose languages (4096 truncated real
+ * batches); a truncated reply is still detected and the batch split (BT-7).
+ */
+const MAX_OUTPUT_TOKENS = 16000;
 
 export class AnthropicProvider implements AIProvider {
   name = "anthropic";
@@ -43,7 +48,7 @@ export class AnthropicProvider implements AIProvider {
           },
           body: JSON.stringify({
             model: this.model,
-            max_tokens: 4096,
+            max_tokens: MAX_OUTPUT_TOKENS,
             system,
             messages: [{ role: "user", content: user }],
           }),
@@ -52,35 +57,24 @@ export class AnthropicProvider implements AIProvider {
         const data = await response.json();
         return data as {
           content: Array<{ type: string; text?: string }>;
+          stop_reason?: string;
           usage?: { input_tokens: number; output_tokens: number };
         };
       },
     );
 
-    const textBlock = result.content?.find((b) => b.type === "text");
-    const content = textBlock?.text;
+    if (result.stop_reason === "max_tokens") {
+      throw new ResponseFormatError("Anthropic reply was truncated (max_tokens)");
+    }
+    const content = result.content
+      ?.filter((b) => b.type === "text")
+      .map((b) => b.text ?? "")
+      .join("");
     if (!content) {
-      throw new Error("Anthropic returned empty response");
+      throw new ResponseFormatError("Anthropic returned an empty response");
     }
-
-    // Extract JSON from the response (Anthropic may wrap it in markdown)
-    const jsonMatch = content.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) {
-      throw new Error("Could not extract JSON from Anthropic response");
-    }
-
-    let parsed: Record<string, string>;
-    try {
-      parsed = JSON.parse(jsonMatch[0]) as Record<string, string>;
-    } catch {
-      throw new Error("Anthropic returned invalid JSON in translation response");
-    }
-    const translations = new Map<string, string>();
-    for (const [key, value] of Object.entries(parsed)) {
-      if (typeof value === "string") {
-        translations.set(key, value);
-      }
-    }
+    // Fences, a preamble or a trailing note are all tolerated (no greedy regex).
+    const translations = new Map(Object.entries(parseTranslationJson(content)));
 
     const tokensUsed =
       (result.usage?.input_tokens ?? 0) +

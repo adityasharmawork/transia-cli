@@ -54,3 +54,28 @@ describe("withRetry hardening", () => {
     expect(fn).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("R8 — retry minors", () => {
+  it("retries a 408 Request Timeout", async () => {
+    const { withRetry } = await import("../../src/utils/retry");
+    let n = 0;
+    const out = await withRetry(
+      async () => (++n === 1 ? new Response("", { status: 408 }) : new Response('{"ok":1}', { status: 200 })),
+      async (r) => r.json(),
+      { baseDelayMs: 1, maxDelayMs: 2 },
+    );
+    expect(out).toEqual({ ok: 1 });
+    expect(n).toBe(2);
+  });
+
+  it("repeated 429s end with the real reason, not 'Unknown error'", async () => {
+    const { withRetry } = await import("../../src/utils/retry");
+    await expect(
+      withRetry(async () => new Response("slow down", { status: 429 }), async (r) => r.json(), {
+        maxRetries: 1,
+        baseDelayMs: 1,
+        maxDelayMs: 2,
+      }),
+    ).rejects.toThrow(/429/);
+  });
+});
