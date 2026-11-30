@@ -63,8 +63,14 @@ export function validateTranslation(
       if (argProblems.length > 0) {
         errors.push(`"${key}": placeholder/argument mismatch (${argProblems.join("; ")})`);
       }
-      const missingTags = multisetDiff(o.tags, t.tags);
-      const extraTags = multisetDiff(t.tags, o.tags);
+      // t.rich needs exactly the original tag names (unknown → throws, missing →
+      // content lost); outside choices the count must match too.
+      const missingTags = [
+        ...new Set([...multisetDiff(o.tags, t.tags), ...[...o.tagNames].filter((n) => !t.tagNames.has(n))]),
+      ];
+      const extraTags = [
+        ...new Set([...multisetDiff(t.tags, o.tags), ...[...t.tagNames].filter((n) => !o.tagNames.has(n))]),
+      ];
       if (missingTags.length > 0 || extraTags.length > 0) {
         const parts: string[] = [];
         if (missingTags.length > 0) parts.push(`missing <${missingTags.join(">, <")}>`);
@@ -281,14 +287,20 @@ function tryParse(message: string): MessageFormatElement[] | null {
 interface MessageShape {
   /** argument name -> element type (argument / number / plural / select …). */
   args: Map<string, number>;
-  /** markup tag names, with multiplicity (order-independent). */
+  /** markup tag names OUTSIDE plural/select branches, with multiplicity. */
   tags: string[];
+  /** every distinct tag name, incl. inside branches (whose count varies by locale). */
+  tagNames: Set<string>;
   /** plural argument name -> the selectors present (CLDR keywords and `=N`). */
   plurals: Map<string, Set<string>>;
 }
 
 /** Walk a parsed message (incl. plural/select options and tag children). */
-function shapeOf(els: MessageFormatElement[], shape: MessageShape = { args: new Map(), tags: [], plurals: new Map() }): MessageShape {
+function shapeOf(
+  els: MessageFormatElement[],
+  shape: MessageShape = { args: new Map(), tags: [], tagNames: new Set(), plurals: new Map() },
+  inChoice = false,
+): MessageShape {
   for (const el of els) {
     switch (el.type) {
       case TYPE.argument:
@@ -307,12 +319,15 @@ function shapeOf(els: MessageFormatElement[], shape: MessageShape = { args: new 
           for (const sel of Object.keys(el.options)) cats.add(sel);
           shape.plurals.set(el.value, cats);
         }
-        for (const opt of Object.values(el.options)) shapeOf(opt.value, shape);
+        // A branch's markup repeats once per branch, and a locale's branch count
+        // differs (ja: other only; ar: six) — so only tag NAMES compare there.
+        for (const opt of Object.values(el.options)) shapeOf(opt.value, shape, true);
         break;
       }
       case TYPE.tag:
-        shape.tags.push(el.value);
-        shapeOf(el.children, shape);
+        if (!inChoice) shape.tags.push(el.value);
+        shape.tagNames.add(el.value);
+        shapeOf(el.children, shape, inChoice);
         break;
       default:
         break;

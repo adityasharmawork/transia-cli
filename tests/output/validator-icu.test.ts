@@ -88,3 +88,20 @@ describe("R4 review — validator", () => {
     expect(v("First line. Second line.", "Première ligne.<br/>Deuxième ligne.", "fr").warnings.join(" ")).toMatch(/br/);
   });
 });
+
+describe("R7 — markup inside plural/select branches", () => {
+  const original =
+    "{count, plural, =1 {<strong>{actor}</strong> deployed 1 file.} other {<strong>{actor}</strong> deployed # files.}}";
+  it("accepts a locale with fewer branches (ja: other only) — fewer tag copies is fine", () => {
+    expect(v(original, "{count, plural, other {<strong>{actor}</strong>が#個のファイルをデプロイしました。}}", "ja").valid).toBe(true);
+  });
+  it("accepts a locale with more branches (ar) — more tag copies is fine", () => {
+    const ar =
+      "{count, plural, =1 {<strong>{actor}</strong> نشر ملفًا.} zero {<strong>{actor}</strong> لم ينشر.} one {<strong>{actor}</strong> نشر ملفًا.} two {<strong>{actor}</strong> نشر ملفين.} few {<strong>{actor}</strong> نشر # ملفات.} many {<strong>{actor}</strong> نشر # ملفًا.} other {<strong>{actor}</strong> نشر # ملف.}}";
+    expect(v(original, ar, "ar").valid).toBe(true);
+  });
+  it("still rejects a renamed or dropped tag inside branches", () => {
+    expect(v(original, "{count, plural, other {<b>{actor}</b> deployed # files.}}", "de").valid).toBe(false);
+    expect(v(original, "{count, plural, =1 {{actor} deployed 1 file.} other {{actor} deployed # files.}}", "de").valid).toBe(false);
+  });
+});
