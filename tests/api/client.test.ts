@@ -82,3 +82,52 @@ describe("apiRequest — origin pinning, redirects, timeout", () => {
     expect(opts.signal).toBeInstanceOf(AbortSignal);
   });
 });
+
+describe("R6 — verify + 401 handling", () => {
+  let home: string;
+  let prevHome: string | undefined;
+  beforeEach(async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    prevHome = process.env.HOME;
+    home = mkdtempSync(join(tmpdir(), "transia-client-r6-"));
+    process.env.HOME = home;
+    delete process.env.TRANSIA_API_URL;
+    delete process.env.TRANSIA_TOKEN;
+  });
+  afterEach(async () => {
+    const { rmSync } = await import("node:fs");
+    vi.unstubAllGlobals();
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("any 401 drops the cached verification, so the next command re-checks", async () => {
+    const { recordVerification, readVerifyCache } = await import("../../src/state/verify-cache");
+    recordVerification("secret-token", "u@example.com");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 401 })));
+    await expect(apiRequest("/api/translate", { method: "POST" })).rejects.toMatchObject({ code: 2 });
+    expect(readVerifyCache()).toBeNull();
+  });
+
+  it("verifyAuth can check a specific token (login re-checking the saved one), even with TRANSIA_TOKEN set", async () => {
+    const { verifyAuth } = await import("../../src/api/client");
+    process.env.TRANSIA_TOKEN = "env-tok";
+    const fetchFn = mockFetch();
+    await verifyAuth("saved-tok");
+    const headers = (fetchFn.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect(headers.Authorization).toBe("Bearer saved-tok");
+  });
+
+  it("verifyAuth uses a short timeout (an offline `status` must not hang for minutes)", async () => {
+    const { verifyAuth } = await import("../../src/api/client");
+    const spy = vi.spyOn(AbortSignal, "timeout");
+    mockFetch();
+    await verifyAuth();
+    expect(spy).toHaveBeenCalledWith(expect.any(Number));
+    expect(spy.mock.calls[0][0]).toBeLessThanOrEqual(20_000);
+    spy.mockRestore();
+  });
+});

@@ -12,6 +12,7 @@ import { applyCommand } from "./apply.js";
 import { setupCommand } from "./setup.js";
 import { widgetCommand } from "./widget.js";
 import { createProject } from "../api/client.js";
+import { requireAuth } from "../api/auth-guard.js";
 import { logger } from "../utils/logger.js";
 import { ExitCode } from "../utils/errors.js";
 import { shouldPromptInteractively } from "../utils/tty.js";
@@ -36,9 +37,9 @@ interface WorkflowState {
 }
 
 function detectWorkflowState(projectRoot: string): WorkflowState {
-  // 1. Auth
+  // 1. Auth — a stored login or a CI token (verified by requireAuth below).
   const credentials = loadCredentials();
-  const isLoggedIn = !!credentials;
+  const isLoggedIn = !!credentials || !!process.env.TRANSIA_TOKEN;
 
   // 2. Config
   const configPath = resolve(projectRoot, "transia.config.json");
@@ -185,6 +186,11 @@ export async function smartCommand(
     await loginCommand();
     return smartCommand(projectRoot, options, depth + 1);
   }
+
+  // Logged in locally — now the same account gate as every other command: the
+  // server must have confirmed this login (cached ≤72h, bounded offline grace).
+  // A revoked/expired session stops here, before anything is created (BS-1).
+  await requireAuth();
 
   // State 2: Logged in but no config
   if (!state.hasConfig) {

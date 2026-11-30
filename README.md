@@ -27,6 +27,12 @@ npx transia init
 
 Requires Node.js 20 or later.
 
+### Account
+
+Every command requires a free Transia account — including when you bring your own AI key. Run `transia login` once (it opens your browser); in CI, set `TRANSIA_TOKEN` instead.
+
+The CLI confirms your login with Transia at most once every 72 hours, so day-to-day commands make no extra network calls. If Transia can't be reached, a login confirmed within the last 7 days keeps working offline; after that, reconnect once to continue. A session revoked on the server stops working at its next check — run `transia login` again.
+
 ## Quick Start
 
 ### 1. Initialize

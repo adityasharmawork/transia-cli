@@ -1,0 +1,108 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// R6 / audit BS-10: `transia login` must exit non-zero when login fails (scripts
+// and smart mode rely on it), keep polling through a transient network blip, and
+// replace a saved session the server no longer accepts.
+
+vi.mock("node:child_process", () => ({ execFileSync: vi.fn() })); // never open a real browser
+vi.mock("../../src/state/credentials", () => ({
+  loadCredentials: vi.fn(),
+  saveCredentials: vi.fn(),
+}));
+vi.mock("../../src/api/client", () => ({
+  initCliSession: vi.fn(),
+  pollCliSession: vi.fn(),
+  verifyAuth: vi.fn(),
+}));
+
+import { loginCommand } from "../../src/commands/login";
+import { loadCredentials, saveCredentials } from "../../src/state/credentials";
+import { initCliSession, pollCliSession, verifyAuth } from "../../src/api/client";
+import { isVerificationFresh } from "../../src/state/verify-cache";
+import { TransiaError, ExitCode } from "../../src/utils/errors";
+
+const mockLoad = vi.mocked(loadCredentials);
+const mockSave = vi.mocked(saveCredentials);
+const mockInit = vi.mocked(initCliSession);
+const mockPoll = vi.mocked(pollCliSession);
+const mockVerify = vi.mocked(verifyAuth);
+
+const FAST = { pollIntervalMs: 0, maxAttempts: 3 };
+const SAVED = { authToken: "old-tok", email: "u@example.test", apiUrl: "https://transia.dev" };
+
+describe("loginCommand — exit codes and polling (BS-10)", () => {
+  let home: string;
+  let prevHome: string | undefined;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    prevHome = process.env.HOME;
+    home = mkdtempSync(join(tmpdir(), "transia-login-"));
+    process.env.HOME = home;
+    mockLoad.mockReturnValue(null);
+    mockInit.mockResolvedValue({ sessionToken: "sess" });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it("an expired login session fails with AUTH_ERROR (was: exit 0)", async () => {
+    mockPoll.mockResolvedValue({ status: "expired" });
+    await expect(loginCommand(FAST)).rejects.toMatchObject({ code: ExitCode.AUTH_ERROR });
+    expect(mockSave).not.toHaveBeenCalled();
+  });
+
+  it("timing out fails with AUTH_ERROR (was: exit 0)", async () => {
+    mockPoll.mockResolvedValue({ status: "pending" });
+    await expect(loginCommand(FAST)).rejects.toMatchObject({ code: ExitCode.AUTH_ERROR });
+    expect(mockPoll).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps polling through a transient network error, then succeeds", async () => {
+    mockPoll
+      .mockRejectedValueOnce(new TransiaError(ExitCode.NETWORK_ERROR, "Could not reach the API"))
+      .mockRejectedValueOnce(new TransiaError(ExitCode.NETWORK_ERROR, "API error (503)", { status: 503 }))
+      .mockResolvedValueOnce({ status: "confirmed", authToken: "new-tok", email: "u@example.test" });
+    await expect(loginCommand(FAST)).resolves.toBeUndefined();
+    expect(mockSave).toHaveBeenCalledWith(expect.objectContaining({ authToken: "new-tok" }));
+    // The server just confirmed this token — the next command needn't re-verify.
+    expect(isVerificationFresh("new-tok")).toBe(true);
+  });
+
+  it("a definitive rejection while polling fails immediately with a non-zero code", async () => {
+    mockPoll.mockRejectedValue(new TransiaError(ExitCode.NETWORK_ERROR, "API error (400): bad session", { status: 400 }));
+    await expect(loginCommand(FAST)).rejects.toMatchObject({ code: ExitCode.AUTH_ERROR });
+    expect(mockPoll).toHaveBeenCalledTimes(1);
+  });
+
+  it("already logged in with a session the server accepts → no new login", async () => {
+    mockLoad.mockReturnValue(SAVED);
+    mockVerify.mockResolvedValue({ valid: true, email: SAVED.email });
+    await expect(loginCommand(FAST)).resolves.toBeUndefined();
+    expect(mockVerify).toHaveBeenCalledWith(SAVED.authToken);
+    expect(mockInit).not.toHaveBeenCalled();
+  });
+
+  it("a saved session the server rejects is replaced by a fresh login (no `logout` dead end)", async () => {
+    mockLoad.mockReturnValue(SAVED);
+    mockVerify.mockRejectedValue(new TransiaError(ExitCode.AUTH_ERROR, "Authentication failed.", { status: 401 }));
+    mockPoll.mockResolvedValue({ status: "confirmed", authToken: "new-tok", email: SAVED.email });
+    await expect(loginCommand(FAST)).resolves.toBeUndefined();
+    expect(mockInit).toHaveBeenCalled();
+    expect(mockSave).toHaveBeenCalledWith(expect.objectContaining({ authToken: "new-tok" }));
+  });
+
+  it("a saved session that can't be checked (offline) is kept — no new login", async () => {
+    mockLoad.mockReturnValue(SAVED);
+    mockVerify.mockRejectedValue(new TransiaError(ExitCode.NETWORK_ERROR, "Could not reach the API"));
+    await expect(loginCommand(FAST)).resolves.toBeUndefined();
+    expect(mockInit).not.toHaveBeenCalled();
+  });
+});

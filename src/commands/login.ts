@@ -3,8 +3,10 @@ import { platform } from "node:os";
 import ora from "ora";
 import chalk from "chalk";
 import { saveCredentials, loadCredentials } from "../state/credentials.js";
-import { initCliSession, pollCliSession } from "../api/client.js";
-import { TransiaError } from "../utils/errors.js";
+import { initCliSession, pollCliSession, verifyAuth } from "../api/client.js";
+import { isDefinitiveRejection } from "../api/auth-guard.js";
+import { recordVerification, clearVerificationCache } from "../state/verify-cache.js";
+import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 
 function openBrowser(url: string): void {
@@ -22,14 +24,49 @@ function openBrowser(url: string): void {
   }
 }
 
-export async function loginCommand(): Promise<void> {
-  // Check if already logged in
+export interface LoginOptions {
+  /** Test seams — production polls every 5s for up to 5 minutes. */
+  pollIntervalMs?: number;
+  maxAttempts?: number;
+}
+
+/**
+ * Is a poll failure worth retrying? A transport failure / timeout (no status),
+ * a server-side 5xx, or a 408/429 is transient — one network blip must not abort
+ * a login the user is completing in the browser (audit BS-10).
+ */
+function isTransientPollError(error: unknown): boolean {
+  if (!(error instanceof TransiaError)) return true;
+  if (error.code === ExitCode.AUTH_ERROR) return false;
+  const status = typeof error.details?.status === "number" ? error.details.status : undefined;
+  return status === undefined || status >= 500 || status === 408 || status === 429;
+}
+
+export async function loginCommand(options: LoginOptions = {}): Promise<void> {
+  const { pollIntervalMs = 5000, maxAttempts = 60 } = options;
+
+  // Already logged in? Re-check the SAVED token (not TRANSIA_TOKEN): a session
+  // the server has revoked must not trap the user behind "run logout first".
   const existing = loadCredentials();
   if (existing) {
+    let rejected = false;
+    try {
+      const result = await verifyAuth(existing.authToken);
+      rejected = !result.valid;
+    } catch (error) {
+      rejected = isDefinitiveRejection(error);
+      // Unreachable → keep the saved login; the next command re-checks it.
+    }
+    if (!rejected) {
+      logger.info(
+        `Already logged in as ${chalk.bold(existing.email)}. Run ${chalk.cyan("transia logout")} first to switch accounts.`,
+      );
+      return;
+    }
+    clearVerificationCache();
     logger.info(
-      `Already logged in as ${chalk.bold(existing.email)}. Run ${chalk.cyan("transia logout")} first to switch accounts.`,
+      `Your saved session for ${chalk.bold(existing.email)} is no longer valid — starting a new login.`,
     );
-    return;
   }
 
   const apiUrl =
@@ -61,45 +98,52 @@ export async function loginCommand(): Promise<void> {
 
   const pollSpinner = ora("Waiting for browser confirmation...").start();
 
-  // Poll for confirmation (max 5 minutes)
-  const maxAttempts = 60;
-  const pollInterval = 5000; // 5 seconds
-
   for (let i = 0; i < maxAttempts; i++) {
-    await new Promise((resolve) => setTimeout(resolve, pollInterval));
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
 
+    let result: Awaited<ReturnType<typeof pollCliSession>>;
     try {
-      const result = await pollCliSession(sessionToken);
-
-      if (result.status === "confirmed" && result.authToken && result.email) {
-        saveCredentials({
-          authToken: result.authToken,
-          email: result.email,
-          apiUrl,
-        });
-
-        pollSpinner.succeed(
-          `Logged in as ${chalk.bold(result.email)}`,
-        );
-        console.log("");
-        return;
-      }
-
-      if (result.status === "expired") {
-        pollSpinner.fail("Login session expired. Please try again.");
-        return;
-      }
+      result = await pollCliSession(sessionToken);
     } catch (error) {
-      // H7: Stop polling on non-network TransiaErrors
-      if (error instanceof TransiaError) {
-        pollSpinner.fail(`Login failed: ${error.message}`);
-        return;
+      if (isTransientPollError(error)) {
+        logger.debug(`Login poll failed transiently; retrying: ${(error as Error)?.message}`);
+        continue;
       }
-      // Network error during polling — keep trying
+      pollSpinner.fail("Login failed");
+      throw new TransiaError(
+        ExitCode.AUTH_ERROR,
+        `Login failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    if (result.status === "confirmed" && result.authToken && result.email) {
+      saveCredentials({
+        authToken: result.authToken,
+        email: result.email,
+        apiUrl,
+      });
+      // The server just confirmed this token: the next command needn't re-verify.
+      recordVerification(result.authToken, result.email);
+
+      pollSpinner.succeed(
+        `Logged in as ${chalk.bold(result.email)}`,
+      );
+      console.log("");
+      return;
+    }
+
+    if (result.status === "expired") {
+      pollSpinner.fail("Login session expired.");
+      throw new TransiaError(
+        ExitCode.AUTH_ERROR,
+        `The login link expired before it was confirmed. Run ${chalk.cyan("transia login")} to try again.`,
+      );
     }
   }
 
-  pollSpinner.fail(
-    "Login timed out. Please try again with `transia login`.",
+  pollSpinner.fail("Login timed out.");
+  throw new TransiaError(
+    ExitCode.AUTH_ERROR,
+    `Login wasn't confirmed in the browser in time. Run ${chalk.cyan("transia login")} to try again.`,
   );
 }
