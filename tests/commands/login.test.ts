@@ -11,6 +11,7 @@ vi.mock("node:child_process", () => ({ execFileSync: vi.fn() })); // never open 
 vi.mock("../../src/state/credentials", () => ({
   loadCredentials: vi.fn(),
   saveCredentials: vi.fn(),
+  deleteCredentials: vi.fn(),
 }));
 vi.mock("../../src/api/client", () => ({
   initCliSession: vi.fn(),
@@ -19,7 +20,7 @@ vi.mock("../../src/api/client", () => ({
 }));
 
 import { loginCommand } from "../../src/commands/login";
-import { loadCredentials, saveCredentials } from "../../src/state/credentials";
+import { loadCredentials, saveCredentials, deleteCredentials } from "../../src/state/credentials";
 import { initCliSession, pollCliSession, verifyAuth } from "../../src/api/client";
 import { isVerificationFresh } from "../../src/state/verify-cache";
 import { TransiaError, ExitCode } from "../../src/utils/errors";
@@ -104,5 +105,34 @@ describe("loginCommand — exit codes and polling (BS-10)", () => {
     mockVerify.mockRejectedValue(new TransiaError(ExitCode.NETWORK_ERROR, "Could not reach the API"));
     await expect(loginCommand(FAST)).resolves.toBeUndefined();
     expect(mockInit).not.toHaveBeenCalled();
+  });
+
+  it("#9 a rejected saved session is removed before the new login (so the session is created on the same host the browser opens)", async () => {
+    mockLoad.mockReturnValue({ ...SAVED, apiUrl: "http://localhost:3000" });
+    mockVerify.mockRejectedValue(new TransiaError(ExitCode.AUTH_ERROR, "Authentication failed.", { status: 401 }));
+    vi.mocked(deleteCredentials).mockImplementation(() => {
+      mockLoad.mockReturnValue(null);
+      return true;
+    });
+    mockPoll.mockResolvedValue({ status: "confirmed", authToken: "new-tok", email: SAVED.email });
+    await loginCommand(FAST);
+    expect(deleteCredentials).toHaveBeenCalled();
+    expect(vi.mocked(deleteCredentials).mock.invocationCallOrder[0]).toBeLessThan(
+      mockInit.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("#2 warns that TRANSIA_TOKEN overrides the saved login", async () => {
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    process.env.TRANSIA_TOKEN = "env-tok";
+    try {
+      mockLoad.mockReturnValue(SAVED);
+      mockVerify.mockResolvedValue({ valid: true, email: SAVED.email });
+      await loginCommand(FAST);
+      const out = stderr.mock.calls.map((c) => String(c[0])).join(" ");
+      expect(out).toMatch(/TRANSIA_TOKEN/);
+    } finally {
+      delete process.env.TRANSIA_TOKEN;
+    }
   });
 });

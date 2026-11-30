@@ -6,7 +6,7 @@ import {
   OFFLINE_GRACE_MS,
   readVerifyCache,
   recordVerification,
-  clearVerificationCache,
+  forgetVerification,
   verificationAge,
 } from "../state/verify-cache.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
@@ -53,18 +53,16 @@ export async function requireAuth(): Promise<void> {
   try {
     const result = await verifyAuth();
     if (!result.valid) {
-      clearVerificationCache();
-      throw new TransiaError(
-        ExitCode.AUTH_ERROR,
-        `Session expired. Run ${chalk.cyan("transia login")} to re-authenticate.`,
-      );
+      forgetVerification(token);
+      throw rejectedError(!!envToken);
     }
     recordVerification(token, result.email);
     logger.debug(`Authenticated as ${result.email}`);
   } catch (error) {
     if (isDefinitiveRejection(error)) {
-      clearVerificationCache();
-      throw error;
+      forgetVerification(token);
+      // `transia login` checks the SAVED login, so it can't fix a bad env token.
+      throw envToken ? rejectedError(true) : error;
     }
 
     // No definitive answer — the server was unreachable or erroring server-side.
@@ -76,24 +74,33 @@ export async function requireAuth(): Promise<void> {
       );
       return;
     }
+    const cause = error instanceof Error && error.message ? ` (${error.message})` : "";
     throw new TransiaError(
       ExitCode.NETWORK_ERROR,
       age === null
-        ? `Could not reach Transia to verify your account. Check your internet connection and try again.`
-        : `Could not reach Transia to verify your account, and it hasn't been verified in the last ` +
+        ? `Could not verify your Transia account${cause}. Check your connection and try again.`
+        : `Could not verify your Transia account${cause}, and it hasn't been verified in the last ` +
           `${Math.round(OFFLINE_GRACE_MS / (24 * 60 * 60 * 1000))} days. Connect to the internet and try again.`,
     );
   }
 }
 
+function rejectedError(fromEnvToken: boolean): TransiaError {
+  return new TransiaError(
+    ExitCode.AUTH_ERROR,
+    fromEnvToken
+      ? `Transia rejected the TRANSIA_TOKEN environment variable (expired or revoked). Unset it, or replace it with a valid token.`
+      : `Session expired. Run ${chalk.cyan("transia login")} to re-authenticate.`,
+  );
+}
+
 /**
- * A reachable server's definitive "no": an AUTH_ERROR (incl. 401 / invalid) or
- * any other client rejection (4xx, e.g. 403 for a deactivated account). A
- * transport failure / timeout carries no status; a 5xx is not a session verdict.
+ * The server's definitive "no" for this session. `/api/auth/verify` only ever
+ * rejects with 401 (apiRequest → AUTH_ERROR) or `valid:false`. Any other status —
+ * a 403/404/407 from a proxy, CDN, WAF or misrouted deploy, a 408/429, a 5xx —
+ * is NOT a verdict on the session: the bounded offline grace applies instead of
+ * wiping a still-valid login.
  */
 export function isDefinitiveRejection(error: unknown): boolean {
-  if (!(error instanceof TransiaError)) return false;
-  if (error.code === ExitCode.AUTH_ERROR) return true;
-  const status = typeof error.details?.status === "number" ? error.details.status : undefined;
-  return status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429;
+  return error instanceof TransiaError && error.code === ExitCode.AUTH_ERROR;
 }

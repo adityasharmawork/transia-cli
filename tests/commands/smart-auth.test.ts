@@ -17,6 +17,7 @@ import { smartCommand } from "../../src/commands/smart";
 import { loadCredentials } from "../../src/state/credentials";
 import { verifyAuth } from "../../src/api/client";
 import { initCommand } from "../../src/commands/init";
+import { loginCommand } from "../../src/commands/login";
 import { TransiaError, ExitCode } from "../../src/utils/errors";
 
 const mockLoad = vi.mocked(loadCredentials);
@@ -68,5 +69,18 @@ describe("smartCommand — account gate (BS-1)", () => {
     await smartCommand(project, { yes: true });
     expect(mockVerify).toHaveBeenCalledTimes(1);
     expect(initCommand).toHaveBeenCalled();
+  });
+
+  it("a failed login in smart mode fails the command (non-zero), it doesn't carry on", async () => {
+    mockLoad.mockReturnValue(null);
+    vi.mocked(loginCommand).mockRejectedValue(new TransiaError(ExitCode.AUTH_ERROR, "Login timed out."));
+    const prevTTY = process.stdin.isTTY;
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    try {
+      await expect(smartCommand(project, { yes: true })).rejects.toMatchObject({ code: ExitCode.AUTH_ERROR });
+      expect(initCommand).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(process.stdin, "isTTY", { value: prevTTY, configurable: true });
+    }
   });
 });

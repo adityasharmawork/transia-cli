@@ -2,10 +2,10 @@ import { execFileSync } from "node:child_process";
 import { platform } from "node:os";
 import ora from "ora";
 import chalk from "chalk";
-import { saveCredentials, loadCredentials } from "../state/credentials.js";
+import { saveCredentials, loadCredentials, deleteCredentials } from "../state/credentials.js";
 import { initCliSession, pollCliSession, verifyAuth } from "../api/client.js";
 import { isDefinitiveRejection } from "../api/auth-guard.js";
-import { recordVerification, clearVerificationCache } from "../state/verify-cache.js";
+import { recordVerification, forgetVerification } from "../state/verify-cache.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 
@@ -45,6 +45,12 @@ function isTransientPollError(error: unknown): boolean {
 export async function loginCommand(options: LoginOptions = {}): Promise<void> {
   const { pollIntervalMs = 5000, maxAttempts = 60 } = options;
 
+  if (process.env.TRANSIA_TOKEN) {
+    logger.warn(
+      "TRANSIA_TOKEN is set in your environment — it overrides this login for every command. Unset it to use the login below.",
+    );
+  }
+
   // Already logged in? Re-check the SAVED token (not TRANSIA_TOKEN): a session
   // the server has revoked must not trap the user behind "run logout first".
   const existing = loadCredentials();
@@ -63,7 +69,10 @@ export async function loginCommand(options: LoginOptions = {}): Promise<void> {
       );
       return;
     }
-    clearVerificationCache();
+    // Remove the rejected login first, so the new session is created on the same
+    // host the browser opens (not a stale saved apiUrl).
+    forgetVerification(existing.authToken);
+    deleteCredentials();
     logger.info(
       `Your saved session for ${chalk.bold(existing.email)} is no longer valid — starting a new login.`,
     );
@@ -133,10 +142,11 @@ export async function loginCommand(options: LoginOptions = {}): Promise<void> {
     }
 
     if (result.status === "expired") {
-      pollSpinner.fail("Login session expired.");
+      pollSpinner.fail("Login session ended.");
       throw new TransiaError(
         ExitCode.AUTH_ERROR,
-        `The login link expired before it was confirmed. Run ${chalk.cyan("transia login")} to try again.`,
+        `The login session ended before this terminal received it (the link expired, or the confirmation ` +
+          `was lost in transit). Run ${chalk.cyan("transia login")} to try again.`,
       );
     }
   }

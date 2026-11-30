@@ -18,13 +18,12 @@ const EMAIL = "u@example.com";
 const TOKEN = "tok-1";
 
 describe("verify-cache — pure verificationAge", () => {
+  const VERIFIED_AT = "2026-01-01T00:00:00.000Z";
   const base: VerifyCache = {
     v: 2,
-    verifiedAt: "2026-01-01T00:00:00.000Z",
-    email: EMAIL,
-    token: tokenFingerprint(TOKEN),
+    entries: { [tokenFingerprint(TOKEN)]: { verifiedAt: VERIFIED_AT, email: EMAIL } },
   };
-  const at = (offsetMs: number) => new Date(Date.parse(base.verifiedAt) + offsetMs);
+  const at = (offsetMs: number) => new Date(Date.parse(VERIFIED_AT) + offsetMs);
 
   it("reports the age of a verification of this token", () => {
     expect(verificationAge(base, TOKEN, at(5000))).toBe(5000);
@@ -36,11 +35,17 @@ describe("verify-cache — pure verificationAge", () => {
 
   it("is a miss for a null or malformed cache", () => {
     expect(verificationAge(null, TOKEN, new Date())).toBeNull();
-    expect(verificationAge({ ...base, verifiedAt: "not-a-date" }, TOKEN, new Date())).toBeNull();
+    expect(
+      verificationAge({ v: 2, entries: { [tokenFingerprint(TOKEN)]: { verifiedAt: "not-a-date", email: EMAIL } } }, TOKEN, new Date()),
+    ).toBeNull();
   });
 
-  it("treats a FUTURE timestamp as unusable (tampered file / clock moved back)", () => {
-    expect(verificationAge(base, TOKEN, at(-1000))).toBeNull();
+  it("a timestamp far in the FUTURE is unusable (tampered file / clock wound back)", () => {
+    expect(verificationAge(base, TOKEN, at(-10 * 60 * 1000))).toBeNull();
+  });
+
+  it("a few minutes of clock skew counts as 'just verified'", () => {
+    expect(verificationAge(base, TOKEN, at(-60 * 1000))).toBe(0);
   });
 
   it("fingerprints are stable, distinct, and don't contain the token", () => {
@@ -70,9 +75,10 @@ describe("verify-cache — fs round-trip (isolated $HOME)", () => {
     recordVerification(TOKEN, EMAIL);
     expect(isVerificationFresh(TOKEN)).toBe(true);
     const cache = readVerifyCache();
-    expect(cache?.email).toBe(EMAIL);
     expect(cache?.v).toBe(2);
-    expect(Number.isNaN(Date.parse(cache!.verifiedAt))).toBe(false);
+    const entry = cache!.entries[tokenFingerprint(TOKEN)];
+    expect(entry.email).toBe(EMAIL);
+    expect(Number.isNaN(Date.parse(entry.verifiedAt))).toBe(false);
   });
 
   it("clearVerificationCache removes the marker", () => {

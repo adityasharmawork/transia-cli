@@ -2,7 +2,7 @@ import { loadCredentials } from "../state/credentials.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { DEFAULT_TIMEOUT_MS } from "../utils/retry.js";
-import { clearVerificationCache } from "../state/verify-cache.js";
+import { forgetVerification } from "../state/verify-cache.js";
 
 const DEFAULT_API_URL = "https://transia.dev";
 
@@ -89,8 +89,9 @@ export async function apiRequest<T>(
     "Content-Type": "application/json",
   };
 
-  if (auth) {
-    headers["Authorization"] = `Bearer ${token ?? getAuthToken()}`;
+  const bearer = auth ? (token ?? getAuthToken()) : undefined;
+  if (bearer) {
+    headers["Authorization"] = `Bearer ${bearer}`;
   }
 
   let res: Response;
@@ -123,7 +124,7 @@ export async function apiRequest<T>(
     if (res.status === 401) {
       // The server just rejected this session: a cached "verified recently"
       // marker must not let the next command skip the check (audit R6).
-      if (auth) clearVerificationCache();
+      if (bearer) forgetVerification(bearer);
       throw new TransiaError(
         ExitCode.AUTH_ERROR,
         "Authentication failed. Run `transia login` to re-authenticate.",

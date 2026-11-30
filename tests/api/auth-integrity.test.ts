@@ -154,3 +154,65 @@ describe("R6 — TRANSIA_TOKEN must be a real token for every command", () => {
     expect(mockVerify).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("R6 review — error classification, env token, skew, multi-login cache", () => {
+  let home: string;
+  let prevHome: string | undefined;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    delete process.env.TRANSIA_TOKEN;
+    prevHome = process.env.HOME;
+    home = mkdtempSync(join(tmpdir(), "transia-r6-rev-"));
+    process.env.HOME = home;
+  });
+  afterEach(() => {
+    delete process.env.TRANSIA_TOKEN;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const httpErr = (status: number) =>
+    new TransiaError(ExitCode.NETWORK_ERROR, `API error (${status}): blocked`, { status });
+
+  it("#1 a 403/404/407 from a proxy or bad deploy is NOT a verdict: the grace still applies", async () => {
+    mockLoad.mockReturnValue(CREDS);
+    for (const status of [403, 404, 407, 408, 429]) {
+      recordVerification(CREDS.authToken, CREDS.email, ago(4 * DAY));
+      mockVerify.mockRejectedValueOnce(httpErr(status));
+      await expect(requireAuth(), String(status)).resolves.toBeUndefined();
+      expect(readVerifyCache(), String(status)).not.toBeNull(); // not wiped
+    }
+  });
+
+  it("#3 with no grace, the failure names the real cause (not just 'check your connection')", async () => {
+    mockLoad.mockReturnValue(CREDS);
+    mockVerify.mockRejectedValue(httpErr(429));
+    await expect(requireAuth()).rejects.toThrow(/429/);
+  });
+
+  it("#2 a rejected TRANSIA_TOKEN says so (login wouldn't help — it checks the saved login)", async () => {
+    mockLoad.mockReturnValue(CREDS);
+    process.env.TRANSIA_TOKEN = "revoked-ci";
+    mockVerify.mockRejectedValue(new TransiaError(ExitCode.AUTH_ERROR, "Authentication failed.", { status: 401 }));
+    await expect(requireAuth()).rejects.toThrow(/TRANSIA_TOKEN/);
+  });
+
+  it("#4 verifying a TRANSIA_TOKEN doesn't evict the saved login's confirmation", async () => {
+    mockLoad.mockReturnValue(CREDS);
+    recordVerification(CREDS.authToken, CREDS.email, ago(4 * DAY));
+    process.env.TRANSIA_TOKEN = "ci-tok";
+    mockVerify.mockResolvedValueOnce({ valid: true, email: "ci@example.test" });
+    await requireAuth();
+    delete process.env.TRANSIA_TOKEN;
+    mockVerify.mockRejectedValueOnce(offline()); // saved login, offline → still within grace
+    await expect(requireAuth()).resolves.toBeUndefined();
+  });
+
+  it("#7 a clock that stepped back a few minutes doesn't void a fresh confirmation", async () => {
+    mockLoad.mockReturnValue(CREDS);
+    recordVerification(CREDS.authToken, CREDS.email, new Date(Date.now() + 2 * 60 * 1000));
+    await expect(requireAuth()).resolves.toBeUndefined();
+    expect(mockVerify).not.toHaveBeenCalled();
+  });
+});
