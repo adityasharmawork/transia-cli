@@ -1,12 +1,11 @@
-import { existsSync, readFileSync, appendFileSync, lstatSync } from "node:fs";
-import writeFileAtomic from "write-file-atomic";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve, basename } from "node:path";
 import chalk from "chalk";
 import ora from "ora";
 import { select, input, checkbox } from "@inquirer/prompts";
 import { saveConfig, loadConfig } from "../state/manager.js";
 import { createDefaultConfig } from "../state/schema.js";
-import { createProject } from "../api/client.js";
+import { registerProject, protectGitignore } from "../setup/register.js";
 import { logger } from "../utils/logger.js";
 import { shouldPromptInteractively } from "../utils/tty.js";
 
@@ -43,35 +42,7 @@ export function detectDirs(projectRoot: string): string[] {
   return dirs;
 }
 
-/** .gitignore patterns that cover `.env.local` (leading whitespace is significant in gitignore). */
-const ENV_LOCAL_PATTERN = /^\/?(\.env\.local|\.env\*\.local|\.env\*|\*\.local|\.env\.\*)\s*$/;
-/** A negation that re-includes it (`!.env.local`, `!.env*.local`). */
-const ENV_LOCAL_NEGATION = /^!\/?\.env(\*|\.local|\*\.local)\s*$/;
-
-/** Is `.env.local` ignored? The LAST matching line wins, like git. */
-function envLocalIgnored(content: string): boolean {
-  let ignored = false;
-  for (const raw of content.split(/\r?\n/)) {
-    if (ENV_LOCAL_PATTERN.test(raw)) ignored = true;
-    else if (ENV_LOCAL_NEGATION.test(raw)) ignored = false;
-  }
-  return ignored;
-}
-
-/**
- * Entries init must add to .gitignore (`existing` = its content, or null if
- * there is none). The project API key init writes to .env.local is a secret:
- * make sure it can't be committed, even in a repo whose .gitignore doesn't cover
- * `.env*` (audit BS-8).
- */
-export function gitignoreAdditions(existing: string | null, opts: { wroteSecret: boolean }): string[] {
-  const content = existing ?? "";
-  const entries: string[] = [];
-  if (opts.wroteSecret && !envLocalIgnored(content)) entries.push(".env.local");
-  if (!content.includes(".transia-state.json")) entries.push(".transia-state.json");
-  if (!content.includes(".transia-state.json.bak")) entries.push(".transia-state.json.bak");
-  return entries;
-}
+export { gitignoreAdditions } from "../setup/register.js";
 
 async function promptOptions(framework: string) {
   // 1. Output format
@@ -231,75 +202,19 @@ export async function initCommand(
   let wroteSecret = false; // set once the project API key is in .env.local
   const regSpinner = ora("Registering project on Transia dashboard...").start();
   try {
-    const result = await createProject({
-      name: projectName,
-      sourceLocale: config.sourceLocale,
-      targetLocales: config.targetLocales,
-      outputFormat: config.output.format,
-    });
-
-    // Save projectId and publicKey into config (safe to commit)
-    config.projectId = result.project._id;
-    config.publicKey = result.project.publicKey;
-    saveConfig(projectRoot, config);
-
-    // Save API key to .env.local (not committed to git)
-    const envLocalPath = resolve(projectRoot, ".env.local");
-    const envContent = existsSync(envLocalPath)
-      ? readFileSync(envLocalPath, "utf-8")
-      : "";
-    const keyLine = /^([ \t]*(?:export[ \t]+)?)TRANSIA_PROJECT_API_KEY[ \t]*=.*$/gm;
-    if (keyLine.test(envContent)) {
-      if (lstatSync(envLocalPath).isSymbolicLink()) {
-        // A shared .env.local (monorepo symlink): never rewrite a file outside
-        // this project — say what to change instead (R13a review).
-        logger.warn(
-          ".env.local is a symlink to a shared file, so Transia didn't change it. Set TRANSIA_PROJECT_API_KEY there to this project's new key (shown once in the dashboard).",
-        );
-      } else {
-        // A key from a PREVIOUS registration: this project's key is returned
-        // only once, so it must replace the stale one — usage and managed
-        // billing used to go to the old project (audit C3-8). Every such line
-        // is replaced (dotenv uses the LAST); `export` is kept; atomic write.
-        let first = true;
-        const updated = envContent.replace(keyLine, (_m, prefix: string) => {
-          if (!first) return "\u0000DROP\u0000";
-          first = false;
-          return `${prefix}TRANSIA_PROJECT_API_KEY=${result.project.apiKey}`;
-        }).replace(/\u0000DROP\u0000\r?\n?/g, "");
-        writeFileAtomic.sync(envLocalPath, updated, { mode: 0o600 });
-        logger.info("Replaced TRANSIA_PROJECT_API_KEY in .env.local with this project's key.");
-      }
-    } else {
-      appendFileSync(
-        envLocalPath,
-        `\n# Transia project API key (for managed provider)\nTRANSIA_PROJECT_API_KEY=${result.project.apiKey}\n`,
-        { mode: 0o600 },
-      );
-    }
-    wroteSecret = true;
-
+    ({ wroteSecret } = await registerProject(projectRoot, config, projectName));
     regSpinner.succeed("Project registered on dashboard");
   } catch (error) {
     regSpinner.warn(
-      "Could not register project on dashboard (you can retry later with the smart command)",
+      "Could not register project on dashboard — run `transia` (no arguments) later to retry",
     );
     logger.debug(
       `Project registration failed: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 
-  // Keep Transia's state — and the .env.local secret — out of git. A secret is
-  // protected even when there is no .gitignore yet (we create one).
-  const gitignorePath = resolve(projectRoot, ".gitignore");
-  const hasGitignore = existsSync(gitignorePath);
-  if (hasGitignore || wroteSecret) {
-    const entries = gitignoreAdditions(hasGitignore ? readFileSync(gitignorePath, "utf-8") : null, { wroteSecret });
-    if (entries.length > 0) {
-      appendFileSync(gitignorePath, "\n# Transia\n" + entries.join("\n") + "\n");
-      logger.debug("Added Transia entries to .gitignore");
-    }
-  }
+  // Keep Transia's state — and the .env.local secret — out of git.
+  protectGitignore(projectRoot, wroteSecret);
 
   // Print success and instructions
   console.log("");

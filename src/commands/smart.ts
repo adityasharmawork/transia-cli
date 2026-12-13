@@ -1,9 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import chalk from "chalk";
 import { select, confirm } from "@inquirer/prompts";
 import { loadCredentials } from "../state/credentials.js";
-import { loadConfig, loadState } from "../state/manager.js";
+import { loadConfig } from "../state/manager.js";
+import { computeCoverage } from "../translate/live.js";
+import { registerProject, protectGitignore } from "../setup/register.js";
 import { loginCommand } from "./login.js";
 import { initCommand } from "./init.js";
 import { translateCommand } from "./translate.js";
@@ -11,9 +13,7 @@ import { statusCommand } from "./status.js";
 import { applyCommand } from "./apply.js";
 import { setupCommand } from "./setup.js";
 import { widgetCommand } from "./widget.js";
-import { createProject } from "../api/client.js";
 import { requireAuth } from "../api/auth-guard.js";
-import { logger } from "../utils/logger.js";
 import { ExitCode } from "../utils/errors.js";
 import { shouldPromptInteractively } from "../utils/tty.js";
 import {
@@ -30,13 +30,15 @@ interface WorkflowState {
   hasProjectOnBackend: boolean;
   hasTranslations: boolean;
   translationsCoverage: number;
+  /** Live strings still untranslated, per target locale (only locales with gaps). */
+  missing: Array<{ locale: string; missing: number }>;
   hasI18nSetup: boolean;
   hasWidget: boolean;
   hasApplied: boolean;
   config: TransiaConfig | null;
 }
 
-function detectWorkflowState(projectRoot: string): WorkflowState {
+async function detectWorkflowState(projectRoot: string): Promise<WorkflowState> {
   // 1. Auth — a stored login or a CI token (verified by requireAuth below).
   const credentials = loadCredentials();
   const isLoggedIn = !!credentials || !!process.env.TRANSIA_TOKEN;
@@ -49,6 +51,7 @@ function detectWorkflowState(projectRoot: string): WorkflowState {
   let hasProjectOnBackend = false;
   let hasTranslations = false;
   let translationsCoverage = 0;
+  let missing: Array<{ locale: string; missing: number }> = [];
   let hasI18nSetup = false;
   let hasWidget = false;
   let hasApplied = false;
@@ -65,31 +68,16 @@ function detectWorkflowState(projectRoot: string): WorkflowState {
     // 3. Backend project
     hasProjectOnBackend = !!(config as Record<string, unknown>).projectId;
 
-    // 4. Translations
-    const statePath = resolve(projectRoot, ".transia-state.json");
-    if (existsSync(statePath)) {
-      try {
-        const state = loadState(projectRoot);
-        const stringCount = Object.keys(state.strings).length;
-        hasTranslations = stringCount > 0;
-
-        if (hasTranslations) {
-          const totalSlots = stringCount * config.targetLocales.length;
-          let filledSlots = 0;
-          for (const entry of Object.values(state.strings)) {
-            for (const locale of config.targetLocales) {
-              if (entry.translations[locale]?.value) filledSlots++;
-            }
-          }
-          translationsCoverage =
-            totalSlots > 0
-              ? Math.round((filledSlots / totalSlots) * 100)
-              : 0;
-        }
-      } catch {
-        // State corrupted, treat as no translations
-      }
-    }
+    // 4. Translations — coverage of the strings the code still uses, read from
+    // the catalogs. A string deleted from the code no longer counts: it used to
+    // keep coverage under 100% forever, looping translate (audit C3-9).
+    const coverage = await computeCoverage(projectRoot, config);
+    const slots = coverage.total * coverage.locales.length;
+    const filled = coverage.locales.reduce((n, l) => n + l.translated, 0);
+    hasTranslations = filled > 0;
+    // Never round a gap up to 100%.
+    translationsCoverage = slots === 0 ? 0 : filled === slots ? 100 : Math.min(99, Math.round((filled / slots) * 100));
+    missing = coverage.locales.filter((l) => l.missing > 0).map(({ locale, missing: m }) => ({ locale, missing: m }));
 
     // 5. i18n setup
     const pkgPath = resolve(projectRoot, "package.json");
@@ -123,6 +111,7 @@ function detectWorkflowState(projectRoot: string): WorkflowState {
     hasProjectOnBackend,
     hasTranslations,
     translationsCoverage,
+    missing,
     hasI18nSetup,
     hasWidget,
     hasApplied,
@@ -135,6 +124,10 @@ export interface SmartOptions {
   yes?: boolean;
   /** Internal: the user declined (or couldn't be asked about) the widget this run. */
   skipWidget?: boolean;
+  /** Internal: translate already ran this run — never loop on it (audit C3-9). */
+  translated?: boolean;
+  /** Internal: dashboard registration was already attempted this run. */
+  registrationTried?: boolean;
 }
 
 export async function smartCommand(
@@ -154,7 +147,7 @@ export async function smartCommand(
     return confirm({ message, default: dflt });
   };
 
-  const state = detectWorkflowState(projectRoot);
+  const state = await detectWorkflowState(projectRoot);
 
   console.log("");
   console.log(chalk.bold("  Welcome to Transia!"));
@@ -208,47 +201,67 @@ export async function smartCommand(
     return;
   }
 
-  // State 3: Config exists but no backend project
-  if (!state.hasProjectOnBackend && state.isLoggedIn) {
-    logger.debug("Project not registered on backend, attempting...");
-    // Silent attempt — don't block the flow
+  // State 3: Config exists but the project isn't on the dashboard — init
+  // couldn't reach the server. Retry once per run (audit C3-12 / E3-3: init
+  // promised a retry here, but this only debug-logged).
+  if (!state.hasProjectOnBackend && state.config && !options.registrationTried) {
+    options = { ...options, registrationTried: true };
+    try {
+      const { wroteSecret } = await registerProject(projectRoot, state.config, basename(projectRoot));
+      protectGitignore(projectRoot, wroteSecret);
+      console.log(chalk.green("  Registered this project on the Transia dashboard."));
+      console.log("");
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      console.log(
+        chalk.dim(`  This project isn't registered on the Transia dashboard yet (${reason}) — Transia will try again next time you run it.`),
+      );
+      console.log("");
+    }
   }
 
-  // State 4: No translations yet — confirm the spend, then run.
-  if (!state.hasTranslations) {
-    if (
-      state.config &&
-      !(await ask(spendPrompt(state.config.provider.name, state.config.targetLocales)))
-    ) {
-      console.log(chalk.dim("  Skipped — run `transia translate` when you're ready."));
-      return;
+  // States 4–5: translations missing or incomplete. Translate runs at most once
+  // per smart run: if it leaves gaps (a provider skipped strings, a validation
+  // failed), re-running it in a loop only spends money (audit C3-9).
+  if (!state.hasTranslations || state.translationsCoverage < 100) {
+    if (options.translated) {
+      if (!state.hasTranslations) {
+        console.log(
+          chalk.yellow("  Nothing was translated — run `transia translate` to see why (no strings found, or the provider failed)."),
+        );
+        return;
+      }
+      const total = state.missing.reduce((n, l) => n + l.missing, 0);
+      console.log(
+        chalk.yellow(
+          `  ${total} translation${total === 1 ? " is" : "s are"} still missing (${state.missing.map((l) => `${l.locale}: ${l.missing}`).join(", ")}). ` +
+            "Run `transia status` for details, or `transia translate` to retry.",
+        ),
+      );
+      console.log("");
+    } else {
+      if (
+        state.config &&
+        !(await ask(spendPrompt(state.config.provider.name, state.config.targetLocales)))
+      ) {
+        console.log(
+          chalk.dim(
+            state.hasTranslations
+              ? `  Left at ${state.translationsCoverage}% — run \`transia translate\` to finish.`
+              : "  Skipped — run `transia translate` when you're ready.",
+          ),
+        );
+        return;
+      }
+      console.log(
+        state.hasTranslations
+          ? chalk.yellow(`  Translations are ${state.translationsCoverage}% complete — translating missing strings...`)
+          : chalk.green("  Project initialized ") + chalk.dim("— translating strings..."),
+      );
+      console.log("");
+      await translateCommand(projectRoot, {});
+      return smartCommand(projectRoot, { ...options, translated: true }, depth + 1);
     }
-    console.log(
-      chalk.green("  Project initialized ") +
-        chalk.dim("— translating strings..."),
-    );
-    console.log("");
-    await translateCommand(projectRoot, {});
-    return smartCommand(projectRoot, options, depth + 1);
-  }
-
-  // State 5: Translations exist but incomplete — confirm the spend, then run.
-  if (state.translationsCoverage < 100) {
-    if (
-      state.config &&
-      !(await ask(spendPrompt(state.config.provider.name, state.config.targetLocales)))
-    ) {
-      console.log(chalk.dim(`  Left at ${state.translationsCoverage}% — run \`transia translate\` to finish.`));
-      return;
-    }
-    console.log(
-      chalk.yellow(
-        `  Translations are ${state.translationsCoverage}% complete — translating missing strings...`,
-      ),
-    );
-    console.log("");
-    await translateCommand(projectRoot, {});
-    return smartCommand(projectRoot, options, depth + 1);
   }
 
   // State 6: No i18n setup yet — confirm the install, then run.
