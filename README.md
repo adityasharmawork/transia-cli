@@ -31,6 +31,8 @@ Requires Node.js 20 or later.
 
 Every command requires a free Transia account — including when you bring your own AI key. Run `transia login` once (it opens your browser); in CI, set `TRANSIA_TOKEN` instead.
 
+To use a staging or self-hosted Transia server from CI, set `TRANSIA_API_URL` (an `https://` URL) next to `TRANSIA_TOKEN` in the CI environment. If the token can't be sent there, the run stops instead of falling back to transia.dev. For a saved login, run `transia login` with `TRANSIA_API_URL` set in your shell: the login is then only ever sent to that server. A non-local `TRANSIA_API_URL` or a `TRANSIA_TOKEN` that any of the project's `.env` files defines (up to the repository root) is never used with a token, so a cloned repository can't redirect your token, choose your login page, or swap your account. A `localhost` URL is the exception: it is accepted from anywhere, for local development.
+
 The CLI confirms your login with Transia at most once every 72 hours, so day-to-day commands make no extra network calls. If Transia can't be reached, a login confirmed within the last 7 days keeps working offline; after that, reconnect once to continue. A session revoked on the server stops working at its next check — run `transia login` again.
 
 ## Quick Start

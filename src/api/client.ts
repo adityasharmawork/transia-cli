@@ -2,6 +2,8 @@ import { loadCredentials } from "../state/credentials.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { DEFAULT_TIMEOUT_MS } from "../utils/retry.js";
+import { apiUrlFromOperator, ignoredTokenReason, operatorToken } from "../utils/env.js";
+import { isHttpsBase, isLocalhost, withoutTrailingSlash } from "./origin.js";
 
 /** Server error codes meaning "this CLI session is not valid" (→ re-login). */
 const SESSION_CODES = new Set(["session_invalid", "auth_header_missing"]);
@@ -18,59 +20,78 @@ const DEFAULT_API_URL = "https://transia.dev";
 export const VERIFY_TIMEOUT_MS = 15_000;
 
 let _httpWarningShown = false;
+let _overrideWarningShown = false;
 
-function isLocalhost(raw: string): boolean {
-  // Exact hostname match only. A substring check (`includes("localhost")`) is
-  // bypassable — `https://localhost.evil.com` and `https://evil.com/localhost`
-  // both contain "localhost" and would leak the bearer token to the attacker.
-  try {
-    const u = new URL(raw);
-    if (u.username || u.password) return false;
-    const host = u.hostname.toLowerCase().replace(/\.$/, "");
-    return (
-      host === "localhost" ||
-      host === "127.0.0.1" ||
-      host === "[::1]" ||
-      host === "::1"
-    );
-  } catch {
-    return false;
-  }
+function warnOnce(message: string): void {
+  if (_overrideWarningShown) return;
+  _overrideWarningShown = true;
+  logger.warn(message);
 }
 
-function getApiUrl(authenticated: boolean): string {
+/** The server a saved login was issued by (it is only ever sent there). */
+function issuerUrl(): string {
+  return withoutTrailingSlash(loadCredentials()?.apiUrl ?? DEFAULT_API_URL);
+}
+
+/**
+ * Where this request goes. `envToken`: its bearer is the operator's
+ * TRANSIA_TOKEN (not a saved login).
+ *
+ * TRANSIA_API_URL is honored for unauthenticated calls (dev flexibility) and,
+ * for signed-in calls, when it is localhost. Any other host receives only an
+ * operator TRANSIA_TOKEN, only over https, and only if no project .env file
+ * defines the URL — a cloned repository must never decide where a token goes.
+ * A refused override with a CI token stops the run (a staging job must not
+ * quietly run against production); a saved login simply goes to its issuer.
+ */
+function getApiUrl(authenticated: boolean, envToken = false): string {
   const env = process.env.TRANSIA_API_URL;
-  // An env override is honored for unauthenticated calls (dev flexibility), but
-  // for AUTHENTICATED calls only when it targets localhost — otherwise a project
-  // .env could redirect the bearer token to an attacker-controlled host.
-  if (env && (!authenticated || isLocalhost(env))) {
-    if (
-      !_httpWarningShown &&
-      !env.startsWith("https://") &&
-      !isLocalhost(env)
-    ) {
+  if (!env) return issuerUrl();
+  if (!authenticated || isLocalhost(env)) {
+    if (!_httpWarningShown && !env.startsWith("https://") && !isLocalhost(env)) {
       _httpWarningShown = true;
       logger.warn(
         "Warning: TRANSIA_API_URL is using HTTP (not HTTPS). Your auth tokens may be sent insecurely over the network.",
       );
     }
-    return env;
+    return withoutTrailingSlash(env);
   }
-  const credentials = loadCredentials();
-  return credentials?.apiUrl ?? DEFAULT_API_URL;
+  if (!envToken) {
+    const issuer = issuerUrl();
+    if (withoutTrailingSlash(env) !== issuer) {
+      warnOnce(
+        `Ignoring TRANSIA_API_URL for signed-in requests: your saved login is only sent to ${issuer}, where it was issued. To use another server, run \`transia login\` with TRANSIA_API_URL set, or use TRANSIA_TOKEN (CI).`,
+      );
+    }
+    return issuer;
+  }
+  if (!isHttpsBase(env)) {
+    throw new TransiaError(
+      ExitCode.CONFIG_ERROR,
+      `TRANSIA_TOKEN is not sent to TRANSIA_API_URL "${env.slice(0, 80)}": it must be an https:// URL (no query or fragment).`,
+    );
+  }
+  if (!apiUrlFromOperator()) {
+    throw new TransiaError(
+      ExitCode.CONFIG_ERROR,
+      "TRANSIA_TOKEN is not sent to TRANSIA_API_URL: a project .env file defines it, and project files never decide where a token goes. Remove it from the project's .env files and set it in the shell or CI environment.",
+    );
+  }
+  return withoutTrailingSlash(env);
 }
 
 function getAuthToken(): string {
   // CI / non-interactive: a token supplied via the real environment takes
   // priority over the stored credential.
-  const envToken = process.env.TRANSIA_TOKEN;
+  // (Not one a project .env supplied: that must not swap the account in use.)
+  const envToken = operatorToken();
   if (envToken) return envToken;
 
   const credentials = loadCredentials();
   if (!credentials?.authToken) {
     throw new TransiaError(
       ExitCode.AUTH_ERROR,
-      "Not logged in. Run `transia login` (or set TRANSIA_TOKEN for CI) to authenticate.",
+      ignoredTokenReason() ?? "Not logged in. Run `transia login` (or set TRANSIA_TOKEN for CI) to authenticate.",
     );
   }
   return credentials.authToken;
@@ -88,13 +109,14 @@ export async function apiRequest<T>(
   } = {},
 ): Promise<T> {
   const { method = "GET", body, auth = true, token, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
-  const url = `${getApiUrl(auth)}${path}`;
+  const bearer = auth ? (token ?? getAuthToken()) : undefined;
+  // The override may only receive a token from the same (real) environment.
+  const envToken = bearer !== undefined && token === undefined && bearer === operatorToken();
+  const url = `${getApiUrl(auth, envToken)}${path}`;
 
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
-
-  const bearer = auth ? (token ?? getAuthToken()) : undefined;
   if (bearer) {
     headers["Authorization"] = `Bearer ${bearer}`;
   }
