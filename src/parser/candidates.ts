@@ -900,7 +900,17 @@ function choiceArgName(choice: Choice): string {
  * machine-translated (audit A3-3). (An inline `<code>` inside a sentence still
  * travels inside that sentence's rich message.)
  */
-const NON_COPY_ELEMENTS = new Set(["style", "script", "pre", "code", "kbd", "samp"]);
+const NON_COPY_ELEMENTS = new Set([
+  "style",
+  "script",
+  "pre",
+  "code",
+  "kbd",
+  "samp",
+  // react-i18next's <Trans>: its children ARE the translation's markup mapping
+  // (<1>…</1> by child index) — rewriting them shifts the indexes (audit A3-10).
+  "Trans",
+]);
 
 /** Is `path` inside one of NON_COPY_ELEMENTS (as a child, attribute value or deeper)? */
 function insideNonCopyElement(path: any): boolean {
@@ -1558,6 +1568,11 @@ export function recordCandidates(
   ): void {
     const trimmed = rawValue.trim();
     if (!isTranslatableString(trimmed)) return;
+    // i18next catalogs interpolate {{x}}, and every {x} placeholder is written as
+    // {{x}} — a LITERAL brace in plain copy would turn into an interpolation and
+    // its text would never render (audit A3-7). Runs, chains and templates bail
+    // on braces already; plain literals are left in place too.
+    if (!icu && LITERAL_ROLES.has(role) && /[{}]/.test(rawValue)) return;
     // A literal's edit replaces the WHOLE value, but the message is trimmed: keep
     // its edge whitespace outside t() (expression positions), so "New " + … still
     // renders its space (audit A3-1). JSX text and run spans are already trimmed
