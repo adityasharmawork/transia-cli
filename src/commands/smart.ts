@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { computeMovePlan } from "../setup/next-prefix.js";
 import { basename, resolve } from "node:path";
 import chalk from "chalk";
 import { select, confirm, input } from "@inquirer/prompts";
@@ -37,6 +38,8 @@ interface WorkflowState {
   hasI18nSetup: boolean;
   hasWidget: boolean;
   hasApplied: boolean;
+  /** SEO prefix mode whose routes still sit outside app/[locale] (no locale URLs yet). */
+  prefixPending: boolean;
   config: TransiaConfig | null;
 }
 
@@ -58,6 +61,7 @@ async function detectWorkflowState(projectRoot: string): Promise<WorkflowState> 
   let hasI18nSetup = false;
   let hasWidget = false;
   let hasApplied = false;
+  let prefixPending = false;
 
   if (hasConfig) {
     try {
@@ -112,6 +116,20 @@ async function detectWorkflowState(projectRoot: string): Promise<WorkflowState> 
 
     // 7. Has `apply` run? (source references a translation hook)
     hasApplied = detectApplied(projectRoot, config.include, config.exclude);
+
+    // 8. SEO prefix mode: until the routes are under app/[locale] there are no
+    //    per-language URLs (guided setup holds the middleware back) — cycle 4.
+    if (config.routing === "prefix") {
+      const appDir = ["src/app", "app"].map((d) => resolve(projectRoot, d)).find((d) => existsSync(d));
+      if (appDir) {
+        try {
+          const entries = readdirSync(appDir, { withFileTypes: true }).map((d) => ({ name: d.name, isDir: d.isDirectory() }));
+          prefixPending = computeMovePlan(entries).move.length > 0;
+        } catch {
+          prefixPending = false;
+        }
+      }
+    }
   }
 
   return {
@@ -125,6 +143,7 @@ async function detectWorkflowState(projectRoot: string): Promise<WorkflowState> 
     hasI18nSetup,
     hasWidget,
     hasApplied,
+    prefixPending,
     config,
   };
 }
@@ -349,7 +368,10 @@ export async function smartCommand(
   // set up" once `apply` has actually replaced the hardcoded strings; otherwise
   // guide the user to the last step instead of over-claiming.
   const readiness = summarizeReadiness(state.hasApplied);
-  console.log(chalk.green.bold(`  ${readiness.title}`));
+  // The apply step depends only on apply; unmoved prefix routes only change the
+  // title (the move is printed below as the last step).
+  const title = state.prefixPending && readiness.applied ? "Almost there — one step left for per-language URLs." : readiness.title;
+  console.log(chalk.green.bold(`  ${title}`));
   console.log("");
 
   if (state.config) {
@@ -388,6 +410,18 @@ export async function smartCommand(
       await applyCommand(projectRoot, {});
       return smartCommand(projectRoot, options, depth + 1);
     }
+  }
+
+  // SEO prefix mode with unmoved routes: the move is the last step. It needs a
+  // clean git tree (commits are the user's call), so say exactly what to run.
+  if (state.prefixPending) {
+    console.log(
+      chalk.yellow(
+        "  Last step: commit your changes, then run `transia setup --seo --move` — it moves your routes under app/[locale] " +
+          "(verified with next build, rolled back on failure) and adds the locale middleware. Until then there are no /es/… URLs.",
+      ),
+    );
+    console.log("");
   }
 
   // The "what next" menu is interactive only; under --yes / non-interactive we're done.

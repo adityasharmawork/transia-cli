@@ -84,3 +84,18 @@ export function splitPlural(message: string): { arg: string; arms: Map<string, s
   if (i !== message.length - 1) return null;
   return { arg: head[1], arms };
 }
+
+/**
+ * The categories some whole number 0–1000 actually reaches, plus `other` (ICU
+ * requires it). es/fr/pt/it `many` exists only for 1,000,000+ — demanding it
+ * warned on every plural (audit cycle 4).
+ */
+export function reachableCategories(locale: string): string[] {
+  return categoriesOf(locale).filter((c) => c === "other" || membersOf(locale, c).length > 0);
+}
+
+/** Does an exact `=N` form cover category `c` in this locale (it means exactly N)? */
+export function exactCovers(locale: string, c: string, exactValues: Set<number>): boolean {
+  const m = membersOf(locale, c);
+  return m.length === 1 && exactValues.has(m[0]);
+}
