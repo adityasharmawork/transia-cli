@@ -48,3 +48,51 @@ export function C() {
     expect(out).toContain(`<Trans i18nKey="welcome" defaults="Hello <1>world</1>">Hello <b>world</b>, welcome back</Trans>`);
   });
 });
+
+describe("R12 review", () => {
+  it("#1 an aliased / namespaced / TransWithoutContext <Trans> is never rewritten either", () => {
+    const src = `import { Trans as T, TransWithoutContext } from "react-i18next";
+import * as R from "react-i18next";
+export function C() {
+  return (<div>
+    <T i18nKey="a">Hello <b>world</b>, welcome back</T>
+    <R.Trans i18nKey="b">Read the <i>docs</i> today</R.Trans>
+    <TransWithoutContext i18nKey="c">Plain inner copy</TransWithoutContext>
+    <p>Outside copy here</p>
+  </div>);
+}`;
+    expect(msgs(src)).toEqual(["Outside copy here"]);
+  });
+
+  it("#2 a project's OWN component named Trans (not from an i18n library) is still copy", () => {
+    const src = `function Trans({ children }: any) { return <span>{children}</span>; }
+export function C() { return <Trans>Welcome to the dashboard</Trans>; }`;
+    expect(msgs(src, { richText: true, plural: true, icu: true })).toEqual(["Welcome to the dashboard"]);
+  });
+
+  it("#2 an i18n <Trans> inline in a next-intl sentence isn't absorbed into t.rich", () => {
+    const src = `import { Trans } from "react-i18next";
+export function C() { return <p>Read the <Trans i18nKey="x">guide</Trans> first please</p>; }`;
+    const out = msgs(src, { richText: true, plural: true, icu: true });
+    expect(out.some((m) => m.includes("<Trans>"))).toBe(false);
+  });
+
+  it("#3 a plural inside <pre> / <Trans> isn't rewritten", () => {
+    const src = "import { Trans } from 'react-i18next';\nexport function C({ n }: any) { return <div><pre>{n === 1 ? `${n} file` : `${n} files`}</pre></div>; }";
+    expect(msgs(src, { richText: true, plural: true, icu: true })).toEqual([]);
+  });
+
+  it("#4 i18next: a value named lng / ns / context isn't passed as an i18next OPTION", () => {
+    const src = `export function C({ ns, lng, context }: any) { return <p>Namespace {ns} in {lng} for {context} now</p>; }`;
+    const [m] = msgs(src);
+    expect(m).not.toMatch(/\{(ns|lng|context)\}/);
+    const hashes = new Set(recordCandidates(src, "C.tsx", i18next).map((c) => c.hash));
+    const out = transformSource(src, "C.tsx", { knownHashes: hashes, format: "i18next" }).output;
+    expect(out).not.toMatch(/\b(ns|lng|context): /);
+  });
+
+  it("#4 next-intl keeps those names (no key churn)", () => {
+    const src = `export function C({ context }: any) { return <p>Shown for {context} only</p>; }`;
+    expect(msgs(src, { richText: true, plural: true, icu: true })).toEqual(["Shown for {context} only"]);
+  });
+});

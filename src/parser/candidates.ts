@@ -718,9 +718,36 @@ interface RawInterp {
  * time. Returns per-occurrence `names` (to build the message) and the
  * de-duplicated `interpolations` (one per unique name, first-occurrence order).
  */
+/**
+ * i18next reads these keys of t()'s options object as OPTIONS, not values:
+ * `t(k, { ns })` would look the text up in another namespace, `{ lng }` in
+ * another language, `{ context }` under a suffixed key (R12 review). A value
+ * with such a name gets a "Value" suffix in i18next messages.
+ */
+export const I18NEXT_OPTION_NAMES = new Set([
+  "lng",
+  "lngs",
+  "ns",
+  "context",
+  "defaultValue",
+  "returnObjects",
+  "returnDetails",
+  "joinArrays",
+  "postProcess",
+  "interpolation",
+  "keySeparator",
+  "nsSeparator",
+  "ordinal",
+  "replace",
+  "fallbackLng",
+  "skipInterpolation",
+]);
+
 function assignInterpNames(
   raws: RawInterp[],
   source: string,
+  /** Names to avoid (i18next option keys) — next-intl passes none, so its keys never change. */
+  reserved?: Set<string>,
 ): { names: string[]; interpolations: NonNullable<Candidate["interpolations"]> } {
   const nameByExpr = new Map<string, string>();
   const used = new Set<string>();
@@ -730,7 +757,8 @@ function assignInterpNames(
     const exprText = source.slice(r.exprStart, r.exprEnd);
     let name = nameByExpr.get(exprText);
     if (name === undefined) {
-      const base = icuArgName(r.baseName); // `{$total}` is invalid ICU (BP-6)
+      const raw = icuArgName(r.baseName); // `{$total}` is invalid ICU (BP-6)
+      const base = reserved?.has(raw) ? `${raw}Value` : raw;
       name = base;
       for (let n = 2; used.has(name); n++) name = `${base}${n}`;
       used.add(name);
@@ -907,10 +935,45 @@ const NON_COPY_ELEMENTS = new Set([
   "code",
   "kbd",
   "samp",
-  // react-i18next's <Trans>: its children ARE the translation's markup mapping
-  // (<1>…</1> by child index) — rewriting them shifts the indexes (audit A3-10).
-  "Trans",
 ]);
+
+/**
+ * react-i18next / next-i18next / next-translate `<Trans>` components bound in the
+ * file being recorded (named, aliased or via a namespace import). Their children
+ * ARE the translation's markup mapping (<1>…</1> by child index) — rewriting them
+ * shifts the indexes (audit A3-10). Matched by IMPORT, not by name: a project's
+ * own component called Trans is ordinary copy (R12 review). Set per file by
+ * recordCandidates (synchronous).
+ */
+const I18N_TRANS_MODULES = new Set(["react-i18next", "next-i18next", "next-translate/Trans", "next-translate"]);
+const I18N_TRANS_NAMES = new Set(["Trans", "TransWithoutContext"]);
+let activeTrans: { locals: Set<string>; namespaces: Set<string> } = { locals: new Set(), namespaces: new Set() };
+
+function collectI18nTrans(program: any): { locals: Set<string>; namespaces: Set<string> } {
+  const locals = new Set<string>();
+  const namespaces = new Set<string>();
+  for (const stmt of program?.body ?? []) {
+    if (stmt.type !== "ImportDeclaration" || !I18N_TRANS_MODULES.has(stmt.source.value)) continue;
+    for (const sp of stmt.specifiers) {
+      const imported = sp.imported?.name ?? sp.imported?.value;
+      if (sp.type === "ImportSpecifier" && I18N_TRANS_NAMES.has(imported)) locals.add(sp.local.name);
+      else if (sp.type === "ImportDefaultSpecifier" && stmt.source.value === "next-translate/Trans") locals.add(sp.local.name);
+      else if (sp.type === "ImportNamespaceSpecifier" || sp.type === "ImportDefaultSpecifier") namespaces.add(sp.local.name);
+    }
+  }
+  return { locals, namespaces };
+}
+
+/** Is this JSX element name an i18n-library <Trans>? */
+function isI18nTrans(name: any): boolean {
+  if (name?.type === "JSXIdentifier") return activeTrans.locals.has(name.name);
+  return (
+    name?.type === "JSXMemberExpression" &&
+    name.object?.type === "JSXIdentifier" &&
+    activeTrans.namespaces.has(name.object.name) &&
+    I18N_TRANS_NAMES.has(name.property?.name)
+  );
+}
 
 /** Is `path` inside one of NON_COPY_ELEMENTS (as a child, attribute value or deeper)? */
 function insideNonCopyElement(path: any): boolean {
@@ -918,6 +981,7 @@ function insideNonCopyElement(path: any): boolean {
     if (p.node?.type === "JSXElement") {
       const name = p.node.openingElement?.name;
       if (name?.type === "JSXIdentifier" && NON_COPY_ELEMENTS.has(name.name)) return true;
+      if (isI18nTrans(name)) return true;
     }
   }
   return false;
@@ -995,6 +1059,8 @@ function exprTok(child: any, source = "", choices = false): RunTok | null {
  * without rich text — any element at all.
  */
 function runTok(child: any, allowTags: boolean, source = "", choices = false): RunTok | null {
+  // An i18n <Trans> owns its own message — never absorbed into a sentence.
+  if (child.type === "JSXElement" && isI18nTrans(child.openingElement?.name)) return null;
   if (child.type === "JSXText") {
     const text = cleanJsxText(child.value);
     return {
@@ -1225,7 +1291,7 @@ function jsxRunOf(
     }
   };
   collect(body);
-  const { names, interpolations } = assignInterpNames(raws, source);
+  const { names, interpolations } = assignInterpNames(raws, source, icu ? undefined : I18NEXT_OPTION_NAMES);
   const nameOf = new Map<string, string>();
   raws.forEach((r, i) => nameOf.set(source.slice(r.exprStart, r.exprEnd), names[i]));
 
@@ -1550,6 +1616,7 @@ export function recordCandidates(
   }
 
   const contextComments = collectContextComments(ast.comments);
+  activeTrans = collectI18nTrans(ast.program);
 
   function record(
     start: number,
@@ -1630,6 +1697,7 @@ export function recordCandidates(
     if (isConsumed(path.node)) return;
     const own = path.node.openingElement?.name;
     if (own?.type === "JSXIdentifier" && NON_COPY_ELEMENTS.has(own.name)) return;
+    if (isI18nTrans(own)) return;
     if (insideNonCopyElement(path)) return;
     // Claim the region whenever a run FORMS (even if the message turns out not to
     // be translatable), matching the old guard: the leaves it spans belong to the
@@ -1694,6 +1762,7 @@ export function recordCandidates(
 
     ConditionalExpression(path: any) {
       if (!plural) return; // i18next: no inline ICU plurals → branches fall back
+      if (insideNonCopyElement(path)) return; // code / markup / an i18n <Trans>
       if (isConsumed(path.node)) return;
       // Only a ternary rendered as a JSX CHILD (inside `{…}`) — not a JSX attribute
       // value or arbitrary logic — is a pluralization site.
@@ -1803,7 +1872,7 @@ export function recordCandidates(
       ops.forEach((o, i) => {
         if (text(o) === null) raws.push({ baseName: valueInterpName(o) ?? `value${i}`, exprStart: o.start, exprEnd: o.end });
       });
-      const { names, interpolations } = assignInterpNames(raws, source);
+      const { names, interpolations } = assignInterpNames(raws, source, icu ? undefined : I18NEXT_OPTION_NAMES);
       let message = "";
       let pending: string | null = null;
       let k = 0;
@@ -1866,7 +1935,7 @@ export function recordCandidates(
         exprStart: expr.start,
         exprEnd: expr.end,
       }));
-      const { names, interpolations } = assignInterpNames(raws, source);
+      const { names, interpolations } = assignInterpNames(raws, source, icu ? undefined : I18NEXT_OPTION_NAMES);
 
       let fullText = "";
       for (let i = 0; i < quasis.length; i++) {
