@@ -92,13 +92,12 @@ describe("extracted next-intl messages parse and render the source text", () => 
     expect(() => parse(msg)).not.toThrow();
   });
 
-  it("i18next (icu off) keeps plain text unescaped", () => {
-    const out = extractStringsFromSource(`export function C() { return <p>{"Use {curly} braces"}</p>; }`, "C.tsx", [], {
-      richText: false,
-      plural: false,
-      icu: false,
-    }).strings.map((s) => s.original);
-    expect(out).toEqual(["Use {curly} braces"]);
+  it("i18next (icu off) keeps plain text unescaped — and skips literal braces (R12: {x} → {{x}})", () => {
+    const opts = { richText: false, plural: false, icu: false };
+    const out = extractStringsFromSource(`export function C() { return <p>{"Don't worry, it's fine"}</p>; }`, "C.tsx", [], opts).strings.map((s) => s.original);
+    expect(out).toEqual(["Don't worry, it's fine"]);
+    const braces = extractStringsFromSource(`export function C() { return <p>{"Use {curly} braces"}</p>; }`, "C.tsx", [], opts).strings;
+    expect(braces).toEqual([]);
   });
 });
 
