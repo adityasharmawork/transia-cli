@@ -3,12 +3,13 @@ import type {
   TranslationRequest,
   TranslationResult,
 } from "./provider.js";
-import { buildPromptForRequest, parseReply, ResponseFormatError } from "./provider.js";
+import { buildPromptForRequest, explainUnavailableModel, parseReply, ResponseFormatError } from "./provider.js";
 import { TransiaError } from "../utils/errors.js";
 import { withRetry } from "../utils/retry.js";
 import { logger } from "../utils/logger.js";
 
-const DEFAULT_MODEL = "claude-sonnet-4-5-20250929";
+// Claude Sonnet 4.5 (claude-sonnet-4-5-20250929) was retired on 2026-11-30.
+const DEFAULT_MODEL = "claude-sonnet-5-5";
 const API_URL = "https://api.anthropic.com/v1/messages";
 /**
  * Room for a 50-string batch in verbose languages (4096 truncated real
@@ -31,11 +32,13 @@ export class AnthropicProvider implements AIProvider {
   name = "anthropic";
   private apiKey: string;
   private model: string;
+  private usingDefault: boolean;
   private maxTokens = MAX_OUTPUT_TOKENS;
 
   constructor(apiKey: string, model?: string) {
     this.apiKey = apiKey;
     this.model = model ?? DEFAULT_MODEL;
+    this.usingDefault = model === undefined;
   }
 
   destroy(): void {
@@ -64,6 +67,11 @@ export class AnthropicProvider implements AIProvider {
             max_tokens: this.maxTokens,
             system,
             messages: [{ role: "user", content: user }],
+            // Sonnet 4.5 ran without thinking when none was asked for; Sonnet 5.5
+            // runs adaptive thinking at "high" by default (billed as output,
+            // sharing max_tokens). "low" is the documented migration for such a
+            // route. Only for this model: older ones reject the field (400).
+            ...(this.model === DEFAULT_MODEL ? { output_config: { effort: "low" } } : {}),
           }),
         }),
       async (response) => {
@@ -78,16 +86,25 @@ export class AnthropicProvider implements AIProvider {
 
     let result: Awaited<ReturnType<typeof call>>;
     try {
-      result = await call();
+      try {
+        result = await call();
+      } catch (error) {
+        const cap = this.lowerCapFrom(error);
+        if (cap === null) throw error;
+        logger.debug(`Anthropic: ${this.model} caps output at ${cap} tokens — retrying with that limit`);
+        this.maxTokens = cap;
+        result = await call();
+      }
     } catch (error) {
-      const cap = this.lowerCapFrom(error);
-      if (cap === null) throw error;
-      logger.debug(`Anthropic: ${this.model} caps output at ${cap} tokens — retrying with that limit`);
-      this.maxTokens = cap;
-      result = await call();
+      throw explainUnavailableModel(error, "Anthropic", this.model, this.usingDefault);
     }
 
     const tokens = (result.usage?.input_tokens ?? 0) + (result.usage?.output_tokens ?? 0);
+    // A safety decline: the same strings would be declined again, so fail the
+    // batch once instead of splitting it (a ResponseFormatError would).
+    if (result.stop_reason === "refusal") {
+      throw new Error("Anthropic declined to translate this batch (stop_reason: refusal).");
+    }
     if (result.stop_reason === "max_tokens") {
       throw new ResponseFormatError("Anthropic reply was truncated (max_tokens)", tokens);
     }

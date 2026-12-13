@@ -3,7 +3,7 @@ import type {
   TranslationRequest,
   TranslationResult,
 } from "./provider.js";
-import { buildPromptForRequest, parseReply, ResponseFormatError } from "./provider.js";
+import { buildPromptForRequest, explainUnavailableModel, parseReply, ResponseFormatError } from "./provider.js";
 import { withRetry } from "../utils/retry.js";
 import { logger } from "../utils/logger.js";
 
@@ -14,10 +14,12 @@ export class GrokProvider implements AIProvider {
   name = "grok";
   private apiKey: string;
   private model: string;
+  private usingDefault: boolean;
 
   constructor(apiKey: string, model?: string) {
     this.apiKey = apiKey;
     this.model = model ?? DEFAULT_MODEL;
+    this.usingDefault = model === undefined;
   }
 
   destroy(): void {
@@ -57,7 +59,9 @@ export class GrokProvider implements AIProvider {
           usage?: { total_tokens: number };
         };
       },
-    );
+    ).catch((error: unknown) => {
+      throw explainUnavailableModel(error, "Grok", this.model, this.usingDefault);
+    });
 
     const choice = result.choices?.[0];
     const tokensUsed = result.usage?.total_tokens ?? 0;

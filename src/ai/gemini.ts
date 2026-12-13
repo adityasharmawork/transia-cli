@@ -3,7 +3,7 @@ import type {
   TranslationRequest,
   TranslationResult,
 } from "./provider.js";
-import { buildPromptForRequest, parseReply, ResponseFormatError } from "./provider.js";
+import { buildPromptForRequest, explainUnavailableModel, parseReply, ResponseFormatError } from "./provider.js";
 import { withRetry } from "../utils/retry.js";
 import { logger } from "../utils/logger.js";
 
@@ -17,10 +17,12 @@ export class GeminiProvider implements AIProvider {
   name = "gemini";
   private apiKey: string;
   private model: string;
+  private usingDefault: boolean;
 
   constructor(apiKey: string, model?: string) {
     this.apiKey = apiKey;
     this.model = model ?? DEFAULT_MODEL;
+    this.usingDefault = model === undefined;
   }
 
   destroy(): void {
@@ -72,7 +74,9 @@ export class GeminiProvider implements AIProvider {
           };
         };
       },
-    );
+    ).catch((error: unknown) => {
+      throw explainUnavailableModel(error, "Gemini", this.model, this.usingDefault);
+    });
 
     const candidate = result.candidates?.[0];
     const tokensUsed = result.usageMetadata?.totalTokenCount ?? 0;
