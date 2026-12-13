@@ -2,6 +2,7 @@ import { loadCredentials } from "../state/credentials.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { DEFAULT_TIMEOUT_MS } from "../utils/retry.js";
+import { setByProjectFile } from "../utils/env.js";
 
 /** Server error codes meaning "this CLI session is not valid" (→ re-login). */
 const SESSION_CODES = new Set(["session_invalid", "auth_header_missing"]);
@@ -18,6 +19,35 @@ const DEFAULT_API_URL = "https://transia.dev";
 export const VERIFY_TIMEOUT_MS = 15_000;
 
 let _httpWarningShown = false;
+let _overrideWarningShown = false;
+
+function isHttpsOrigin(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Why a non-local TRANSIA_API_URL can't receive this request's token, or null
+ * when it may. Only a token the operator put in the real environment
+ * (TRANSIA_TOKEN — CI) may follow an HTTPS override from that same
+ * environment. A saved login goes only to the server that issued it, and a URL
+ * from a project's .env never receives a token (a cloned repo controls it).
+ */
+function overrideRefusal(env: string, envToken: boolean): string | null {
+  if (setByProjectFile("TRANSIA_API_URL")) {
+    return "TRANSIA_API_URL comes from this project's .env files, which never decide where your token is sent. Set it in the shell or CI environment instead.";
+  }
+  if (!envToken) {
+    const issuer = loadCredentials()?.apiUrl ?? DEFAULT_API_URL;
+    return `your saved login is only sent to ${issuer}, where it was issued. To use another server, run \`transia login\` with TRANSIA_API_URL set, or use TRANSIA_TOKEN (CI).`;
+  }
+  if (!isHttpsOrigin(env)) return "TRANSIA_API_URL must be an https:// URL for signed-in requests.";
+  return null;
+}
 
 function isLocalhost(raw: string): boolean {
   // Exact hostname match only. A substring check (`includes("localhost")`) is
@@ -38,12 +68,22 @@ function isLocalhost(raw: string): boolean {
   }
 }
 
-function getApiUrl(authenticated: boolean): string {
+/** `envToken`: the bearer this request sends is TRANSIA_TOKEN (not a saved login). */
+function getApiUrl(authenticated: boolean, envToken = false): string {
   const env = process.env.TRANSIA_API_URL;
-  // An env override is honored for unauthenticated calls (dev flexibility), but
-  // for AUTHENTICATED calls only when it targets localhost — otherwise a project
-  // .env could redirect the bearer token to an attacker-controlled host.
-  if (env && (!authenticated || isLocalhost(env))) {
+  // An env override is honored for unauthenticated calls (dev flexibility). For
+  // AUTHENTICATED calls: localhost always; any other host only as
+  // overrideRefusal() allows — never where a project file could redirect the
+  // bearer token to an attacker-controlled host.
+  let refusal: string | null = null;
+  if (env && authenticated && !isLocalhost(env)) {
+    refusal = overrideRefusal(env, envToken);
+    if (refusal && !_overrideWarningShown) {
+      _overrideWarningShown = true;
+      logger.warn(`Ignoring TRANSIA_API_URL for signed-in requests: ${refusal}`);
+    }
+  }
+  if (env && !refusal) {
     if (
       !_httpWarningShown &&
       !env.startsWith("https://") &&
@@ -88,13 +128,14 @@ export async function apiRequest<T>(
   } = {},
 ): Promise<T> {
   const { method = "GET", body, auth = true, token, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
-  const url = `${getApiUrl(auth)}${path}`;
+  const bearer = auth ? (token ?? getAuthToken()) : undefined;
+  // The override may only receive a token from the same (real) environment.
+  const envToken = bearer !== undefined && token === undefined && bearer === process.env.TRANSIA_TOKEN;
+  const url = `${getApiUrl(auth, envToken)}${path}`;
 
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
-
-  const bearer = auth ? (token ?? getAuthToken()) : undefined;
   if (bearer) {
     headers["Authorization"] = `Bearer ${bearer}`;
   }
