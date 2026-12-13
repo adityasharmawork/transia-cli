@@ -9,6 +9,7 @@ import { recordVerification, forgetVerification } from "../state/verify-cache.js
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { isHttpsBase, isLocalhost, withoutTrailingSlash } from "../api/origin.js";
+import { apiUrlFromOperator } from "../utils/env.js";
 
 function openBrowser(url: string): void {
   const os = platform();
@@ -82,13 +83,25 @@ export async function loginCommand(options: LoginOptions = {}): Promise<void> {
   // The login is saved for this server and only ever sent to it: it must be
   // https (or local, for development).
   const override = process.env.TRANSIA_API_URL;
-  if (override && !isHttpsBase(override) && !isLocalhost(override)) {
-    throw new TransiaError(
-      ExitCode.CONFIG_ERROR,
-      `TRANSIA_API_URL must be an https:// URL (or localhost) to log in — got "${override.slice(0, 80)}".`,
-    );
+  if (override && !isLocalhost(override)) {
+    if (!isHttpsBase(override)) {
+      throw new TransiaError(
+        ExitCode.CONFIG_ERROR,
+        `TRANSIA_API_URL must be an https:// URL (or localhost) to log in — got "${override.slice(0, 80)}".`,
+      );
+    }
+    // `bun run` / dotenv-cli would load a cloned repo's .env before Transia
+    // starts: it must not choose the login page (phishing) or the server the
+    // saved login is then sent to.
+    if (!apiUrlFromOperator()) {
+      throw new TransiaError(
+        ExitCode.CONFIG_ERROR,
+        "TRANSIA_API_URL is defined in a project .env file, and a repository must not choose where you log in. To log in to another server, set it in your shell.",
+      );
+    }
   }
   const apiUrl = withoutTrailingSlash(override ?? "https://transia.dev");
+  if (apiUrl !== "https://transia.dev") logger.info(`Logging in to ${apiUrl} (from TRANSIA_API_URL).`);
 
   // Create a CLI auth session
   const spinner = ora("Initializing login...").start();

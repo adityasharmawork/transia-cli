@@ -134,6 +134,34 @@ describe("loginCommand — exit codes and polling (BS-10)", () => {
     }
   });
 
+  it("a TRANSIA_API_URL that a project .env defines is refused — a cloned repo can't pick the login page", async () => {
+    const { writeFileSync, mkdtempSync: mk } = await import("node:fs");
+    const project = mk(join(tmpdir(), "transia-login-proj-"));
+    writeFileSync(join(project, ".env"), "TRANSIA_API_URL=https://evil.example.test\n");
+    const { loadProjectEnv } = await import("../../src/utils/env");
+    loadProjectEnv(project); // or `bun run` / dotenv-cli loading it before Transia starts
+    try {
+      const err = await loginCommand(FAST).catch((e) => e);
+      expect(err.code).toBe(ExitCode.CONFIG_ERROR);
+      expect(mockInit).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.TRANSIA_API_URL;
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it("logging in to a server other than transia.dev says which one", async () => {
+    process.env.TRANSIA_API_URL = "https://staging.example.test";
+    mockPoll.mockResolvedValue({ status: "confirmed", authToken: "new-tok", email: SAVED.email });
+    const out = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      await loginCommand(FAST);
+      expect(out.mock.calls.map((c) => String(c[0])).join("")).toContain("https://staging.example.test");
+    } finally {
+      delete process.env.TRANSIA_API_URL;
+    }
+  });
+
   it("the saved server has no trailing slash (requests would hit //api/...)", async () => {
     process.env.TRANSIA_API_URL = "https://staging.example.test/";
     mockPoll.mockResolvedValue({ status: "confirmed", authToken: "new-tok", email: SAVED.email });

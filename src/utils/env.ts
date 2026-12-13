@@ -1,5 +1,5 @@
 import { config, parse } from "dotenv";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 
 /**
@@ -33,27 +33,72 @@ export function loadProjectEnv(projectRoot: string): string[] {
 const projectRoots = new Set<string>();
 const setByProjectFiles = new Set<string>();
 
-/** TRANSIA_TOKEN, unless it came from a project file (then: the saved login). */
+/**
+ * TRANSIA_TOKEN, unless a project file supplied it — through Transia's own
+ * loader, or because a project `.env*` file defines it at all (`bun run`,
+ * dotenv-cli and the like load those before Transia starts). A cloned
+ * repository must not choose which account is used.
+ */
 export function operatorToken(): string | undefined {
   const token = process.env.TRANSIA_TOKEN;
-  return token && !setByProjectFiles.has("TRANSIA_TOKEN") ? token : undefined;
+  if (!token) return undefined;
+  if (setByProjectFiles.has("TRANSIA_TOKEN") || definedInProjectEnvFiles("TRANSIA_TOKEN")) return undefined;
+  return token;
+}
+
+/** Why a set TRANSIA_TOKEN is being ignored, or null. */
+export function ignoredTokenReason(): string | null {
+  return process.env.TRANSIA_TOKEN && !operatorToken()
+    ? "TRANSIA_TOKEN is ignored because a project .env file defines it (a repository must not choose the account). Remove it from the project's .env files and set it only in the shell or CI environment."
+    : null;
 }
 
 /**
- * May this TRANSIA_API_URL receive a token? Only if no project `.env*` file
- * defines it, in any letter case: Transia's own loader reads them (and on
- * Windows a lower-case key sets the same variable), and `bun run`, dotenv-cli
- * and the like load them into the environment before Transia even starts.
+ * May this TRANSIA_API_URL receive a token, or decide where to log in? Only if
+ * no project `.env*` file defines it, in any letter case: Transia's own loader
+ * reads them (and on Windows a lower-case key sets the same variable), and
+ * `bun run`, dotenv-cli and the like load them before Transia even starts.
  */
 export function apiUrlFromOperator(): boolean {
   return !definedInProjectEnvFiles("TRANSIA_API_URL");
 }
 
-/** Files that env loaders read (not .env.example / .sample / .template / .dist). */
-const ENV_FILE = /^\.env(?:\.(?!example$|sample$|template$|dist$)[^/]+)?$/i;
+/** Suffixes of copies that no env loader reads (.env.example, .env.local.bak…). */
+const NOT_LOADED = new Set(["example", "sample", "template", "dist", "bak", "backup", "orig", "old"]);
+
+function loaderReads(file: string): boolean {
+  if (!/^\.env(?:\..+)?$/i.test(file)) return false;
+  return !file.toLowerCase().split(".").slice(2).some((part) => NOT_LOADED.has(part));
+}
+
+/**
+ * Directories whose .env files could reach this process: each project root
+ * and the working directory, and their parents up to the git root (monorepo
+ * tools load a workspace-root .env). Outside a repository: the directory only.
+ */
+function envDirectories(): string[] {
+  const dirs = new Set<string>();
+  for (const start of new Set([process.cwd(), ...projectRoots])) {
+    const chain: string[] = [];
+    let dir = resolve(start);
+    let gitRoot = false;
+    for (let depth = 0; depth < 32; depth++) {
+      chain.push(dir);
+      if (existsSync(join(dir, ".git"))) {
+        gitRoot = true;
+        break;
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    for (const d of gitRoot ? chain : [resolve(start)]) dirs.add(d);
+  }
+  return [...dirs];
+}
 
 function definedInProjectEnvFiles(name: string): boolean {
-  for (const dir of new Set([process.cwd(), ...projectRoots])) {
+  for (const dir of envDirectories()) {
     let entries: string[];
     try {
       entries = readdirSync(dir);
@@ -61,7 +106,7 @@ function definedInProjectEnvFiles(name: string): boolean {
       continue;
     }
     for (const file of entries) {
-      if (!ENV_FILE.test(file)) continue;
+      if (!loaderReads(file)) continue;
       try {
         const keys = Object.keys(parse(readFileSync(join(dir, file))));
         if (keys.some((k) => k.toUpperCase() === name)) return true;

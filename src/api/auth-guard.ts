@@ -11,7 +11,7 @@ import {
 } from "../state/verify-cache.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
-import { operatorToken } from "../utils/env.js";
+import { ignoredTokenReason, operatorToken } from "../utils/env.js";
 
 /**
  * Every command requires a Transia account the SERVER has confirmed (product
@@ -42,7 +42,7 @@ export async function requireAuth(): Promise<void> {
   if (!token) {
     throw new TransiaError(
       ExitCode.AUTH_ERROR,
-      `Not logged in. Run ${chalk.cyan("transia login")} (or set TRANSIA_TOKEN for CI) to authenticate.`,
+      ignoredTokenReason() ?? `Not logged in. Run ${chalk.cyan("transia login")} (or set TRANSIA_TOKEN for CI) to authenticate.`,
     );
   }
 
