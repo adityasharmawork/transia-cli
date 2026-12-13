@@ -143,6 +143,27 @@ export function parseReply(
   }
 }
 
+/**
+ * Providers retire model IDs (gemini-2.0-flash, claude-sonnet-4-5-20250929…).
+ * Their "no such model" answer is then a 404 — or a 400 naming the model —
+ * on every batch. Turn it into a config error that stops the run and says what
+ * to change, instead of a raw HTTP error per batch.
+ */
+export function explainUnavailableModel(error: unknown, label: string, model: string, isDefault: boolean): unknown {
+  if (!(error instanceof TransiaError) || error.code !== ExitCode.NETWORK_ERROR) return error;
+  const m = error.message;
+  const gone =
+    /\(HTTP 404\)/.test(m) ||
+    (/\(HTTP 400\)/.test(m) &&
+      m.includes(model) &&
+      /not (?:found|supported|available)|does ?n[o']t exist|no longer available|unknown model|invalid model/i.test(m));
+  if (!gone) return error;
+  const fix = isDefault
+    ? `Transia's default ${label} model "${model}" is no longer available. Update transia (npm i -g transia@latest), or set provider.model in transia.config.json to a current ${label} model.`
+    : `${label} doesn't serve the model "${model}" (it may have been retired, or this key can't use it). Set provider.model in transia.config.json to a current ${label} model.`;
+  return new TransiaError(ExitCode.CONFIG_ERROR, `${fix}\n  Provider said: ${m}`);
+}
+
 export interface TranslationResult {
   translations: Map<string, string>; // key → translated string
   provider: string;
