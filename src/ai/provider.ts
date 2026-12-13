@@ -155,11 +155,12 @@ export function explainUnavailableModel(error: unknown, label: string, model: st
   const gone =
     /\(HTTP 404\)/.test(m) ||
     (/\(HTTP 400\)/.test(m) &&
-      m.includes(model) &&
-      /not (?:found|supported|available)|does ?n[o']t exist|no longer available|unknown model|invalid model/i.test(m));
+      (/model_not_found/.test(m) ||
+        (m.includes(model) &&
+          /not (?:found|supported|available)|does ?n[o']t exist|no longer (?:available|accessible)|deprecated|unknown model|invalid model/i.test(m))));
   if (!gone) return error;
   const fix = isDefault
-    ? `Transia's default ${label} model "${model}" is no longer available. Update transia (npm i -g transia@latest), or set provider.model in transia.config.json to a current ${label} model.`
+    ? `Transia's default ${label} model "${model}" is no longer available, or this key can't use it. Update transia (npm i -g transia@latest), or set provider.model in transia.config.json to a current ${label} model.`
     : `${label} doesn't serve the model "${model}" (it may have been retired, or this key can't use it). Set provider.model in transia.config.json to a current ${label} model.`;
   return new TransiaError(ExitCode.CONFIG_ERROR, `${fix}\n  Provider said: ${m}`);
 }
@@ -190,6 +191,8 @@ export function createProvider(
   model?: string,
   projectRoot?: string,
 ): AIProvider {
+  // A blank model means "use the default" (sending "" fails every request).
+  model = model?.trim() || undefined;
   // Resolve "auto" to the provider that was detected from env vars
   const resolvedName = name === "auto" ? (getDetectedProvider() ?? "openai") : name;
 

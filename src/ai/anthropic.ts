@@ -67,6 +67,11 @@ export class AnthropicProvider implements AIProvider {
             max_tokens: this.maxTokens,
             system,
             messages: [{ role: "user", content: user }],
+            // Sonnet 4.5 ran without thinking when none was asked for; Sonnet 5.5
+            // runs adaptive thinking at "high" by default (billed as output,
+            // sharing max_tokens). "low" is the documented migration for such a
+            // route. Only for this model: older ones reject the field (400).
+            ...(this.model === DEFAULT_MODEL ? { output_config: { effort: "low" } } : {}),
           }),
         }),
       async (response) => {
@@ -95,6 +100,11 @@ export class AnthropicProvider implements AIProvider {
     }
 
     const tokens = (result.usage?.input_tokens ?? 0) + (result.usage?.output_tokens ?? 0);
+    // A safety decline: the same strings would be declined again, so fail the
+    // batch once instead of splitting it (a ResponseFormatError would).
+    if (result.stop_reason === "refusal") {
+      throw new Error("Anthropic declined to translate this batch (stop_reason: refusal).");
+    }
     if (result.stop_reason === "max_tokens") {
       throw new ResponseFormatError("Anthropic reply was truncated (max_tokens)", tokens);
     }
