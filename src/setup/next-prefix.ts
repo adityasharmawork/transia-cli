@@ -194,7 +194,17 @@ export const config = {
  * already exist, so the safe default never clobbers a user's layout.
  * `routingImport` is the path to `i18n/routing` relative to the layout file.
  */
-export function localeLayoutTemplate(routingImport = "../../i18n/routing"): string {
+export function localeLayoutTemplate(routingImport = "../../i18n/routing", typescript = true): string {
+  // Untyped props for a JavaScript project (layout.js) — C3-4.
+  const props = typescript
+    ? `{
+  children,
+  params,
+}: {
+  children: React.ReactNode;
+  params: Promise<{ locale: string }>;
+}`
+    : `{ children, params }`;
   return `import { NextIntlClientProvider, hasLocale } from "next-intl";
 import { notFound } from "next/navigation";
 import { setRequestLocale } from "next-intl/server";
@@ -204,13 +214,7 @@ export function generateStaticParams() {
   return routing.locales.map((locale) => ({ locale }));
 }
 
-export default async function LocaleLayout({
-  children,
-  params,
-}: {
-  children: React.ReactNode;
-  params: Promise<{ locale: string }>;
-}) {
+export default async function LocaleLayout(${props}) {
   const { locale } = await params;
   if (!hasLocale(routing.locales, locale)) {
     notFound();
@@ -232,8 +236,10 @@ export default async function LocaleLayout({
 // --- hreflang alternates + localized sitemap generators ---
 
 /** Source for `i18n/metadata.ts` — a getAlternates(pathname) hreflang helper. */
-export function metadataHelperModule(siteUrl: string): string {
+export function metadataHelperModule(siteUrl: string, typescript = true): string {
   const base = siteUrl.replace(/\/+$/, "");
+  const pathnameParam = typescript ? "pathname: string" : "pathname";
+  const languagesDecl = typescript ? "const languages: Record<string, string> = {};" : "const languages = {};";
   return `import { routing } from "./routing";
 import { getPathname } from "./navigation";
 
@@ -246,8 +252,8 @@ const SITE_URL = "${base}";
  * Link headers — set \`alternateLinks: false\` in i18n/routing.ts if you want
  * these <head> tags to be the only source.
  */
-export function getAlternates(pathname: string) {
-  const languages: Record<string, string> = {};
+export function getAlternates(${pathnameParam}) {
+  ${languagesDecl}
   for (const locale of routing.locales) {
     languages[locale] = SITE_URL + getPathname({ href: pathname, locale });
   }
@@ -266,10 +272,13 @@ export function sitemapModule(
   siteUrl: string,
   routingImport = "../i18n/routing",
   navigationImport = "../i18n/navigation",
+  typescript = true,
 ): string {
   const base = siteUrl.replace(/\/+$/, "");
-  return `import type { MetadataRoute } from "next";
-import { routing } from "${routingImport}";
+  const typeImport = typescript ? `import type { MetadataRoute } from "next";\n` : "";
+  const returnType = typescript ? ": MetadataRoute.Sitemap" : "";
+  const languagesDecl = typescript ? "const languages: Record<string, string> = {};" : "const languages = {};";
+  return `${typeImport}import { routing } from "${routingImport}";
 import { getPathname } from "${navigationImport}";
 
 const SITE_URL = "${base}";
@@ -278,9 +287,9 @@ const SITE_URL = "${base}";
 // Locale variants + hreflang alternates are generated automatically.
 const pathnames = ["/"];
 
-export default function sitemap(): MetadataRoute.Sitemap {
+export default function sitemap()${returnType} {
   return pathnames.map((pathname) => {
-    const languages: Record<string, string> = {};
+    ${languagesDecl}
     for (const locale of routing.locales) {
       languages[locale] = SITE_URL + getPathname({ href: pathname, locale });
     }

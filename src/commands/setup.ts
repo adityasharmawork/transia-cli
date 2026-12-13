@@ -11,9 +11,11 @@ import {
   renameSync,
   statSync,
 } from "node:fs";
-import { resolve, relative, dirname, join } from "node:path";
+import { resolve, relative, dirname, join, basename } from "node:path";
 import { execFileSync } from "node:child_process";
 import { spawnCommand } from "../utils/spawn.js";
+import { detectPackageManager, installArgs, type PackageManager } from "../utils/package-manager.js";
+import { syncLocaleArray } from "../setup/locale-sync.js";
 import ora from "ora";
 import chalk from "chalk";
 import { parse as parseModule } from "@babel/parser";
@@ -68,29 +70,77 @@ function detectFramework(projectRoot: string): "nextjs" | "react" {
 }
 
 /**
- * Detect package manager from lock files.
+ * Is this a TypeScript project? Generated files must match: a `.ts` file in a
+ * JavaScript Next app makes `next build` demand a TypeScript install (audit
+ * C3-4). TypeScript = a tsconfig.json, or any TS signal (Next writes the
+ * tsconfig itself on first run): next.config.ts, a .tsx root layout or entry.
  */
-function detectPackageManager(
-  projectRoot: string,
-): "pnpm" | "yarn" | "npm" {
-  if (existsSync(resolve(projectRoot, "pnpm-lock.yaml"))) return "pnpm";
-  if (existsSync(resolve(projectRoot, "yarn.lock"))) return "yarn";
-  return "npm";
+function isTypeScriptProject(projectRoot: string): boolean {
+  return [
+    "tsconfig.json",
+    "next.config.ts",
+    "next.config.mts",
+    "app/layout.tsx",
+    "src/app/layout.tsx",
+    "src/main.tsx",
+    "src/index.tsx",
+  ].some((f) => existsSync(resolve(projectRoot, f))) ||
+    // …or any .ts/.tsx file at the top of the app / src directories.
+    ["app", "src/app", "src"].some((d) => {
+      try {
+        return readdirSync(resolve(projectRoot, d)).some((n) => /\.(ts|tsx)$/.test(n) && !n.endsWith(".d.ts"));
+      } catch {
+        return false;
+      }
+    });
+}
+
+/** An existing `<base>` module in any flavour, else the default path for this project's language. */
+function moduleFile(dir: string, base: string, ts: boolean): string {
+  for (const ext of ["ts", "tsx", "js", "jsx", "mjs"]) {
+    const p = resolve(dir, `${base}.${ext}`);
+    if (existsSync(p)) return p;
+  }
+  return resolve(dir, `${base}.${ts ? "ts" : "js"}`);
+}
+
+/** POSIX-style relative path for imports and messages. */
+function relPosix(from: string, to: string): string {
+  return relative(from, to).split("\\").join("/");
+}
+
+/**
+ * Bring an existing generated module's `locales` array in line with the config
+ * (in place, keeping the user's edits) — locales added after setup used to stay
+ * unwired (audit C3-10). Reports what it did.
+ */
+function syncLocales(
+  path: string,
+  locales: string[],
+  label: string,
+  created: string[],
+  skipped: string[],
+): void {
+  const source = readFileSync(path, "utf-8");
+  const r = syncLocaleArray(source, locales);
+  if (!r) {
+    skipped.push(`${label} — couldn't find its locales list; make sure it lists ${locales.join(", ")}.`);
+    return;
+  }
+  if (r.changed) {
+    writeFileSync(path, r.output, "utf-8");
+    created.push(`${label} (locales updated: ${locales.join(", ")})`);
+  }
 }
 
 function runInstall(
-  pm: "pnpm" | "yarn" | "npm",
+  pm: PackageManager,
   packages: string[],
   projectRoot: string,
   verbose: boolean,
 ): void {
   const cmd = pm;
-  const args =
-    pm === "yarn"
-      ? ["add", ...packages]
-      : pm === "pnpm"
-        ? ["add", ...packages]
-        : ["install", ...packages];
+  const args = installArgs(pm, packages);
   // npm/pnpm/yarn are .cmd shims on Windows (fixed package names only).
   const run = spawnCommand(cmd, args);
   execFileSync(run.file, run.args, {
@@ -123,7 +173,7 @@ function isInstalled(
 function setupNextIntl(
   projectRoot: string,
   config: import("../state/schema.js").TransiaConfig,
-  pm: "pnpm" | "yarn" | "npm",
+  pm: PackageManager,
   options: SetupOptions,
 ): { installed: string[]; created: string[]; skipped: string[] } {
   const installed: string[] = [];
@@ -163,14 +213,16 @@ function setupNextIntl(
   //    cookie, and a locales module. No routing.ts, no middleware.ts — the old
   //    prefix middleware 404'd every route because pages were never moved under
   //    app/[locale]/. Cookie mode keeps pages exactly where they are.
+  const ts = isTypeScriptProject(projectRoot);
   const i18nDir = resolve(projectRoot, "i18n");
   mkdirSync(i18nDir, { recursive: true });
-  const requestPath = resolve(i18nDir, "request.ts");
+  const requestPath = moduleFile(i18nDir, "request", ts);
+  const requestRel = relPosix(projectRoot, requestPath);
   const requestSrc = cookieRequestConfig(config.sourceLocale, allLocales, config.output.path);
   const existingRequest = existsSync(requestPath) ? readFileSync(requestPath, "utf-8") : null;
   if (existingRequest === null) {
     writeFileSync(requestPath, requestSrc, "utf-8");
-    created.push("i18n/request.ts");
+    created.push(requestRel);
   } else if (
     existingRequest.includes("requestLocale") ||
     existingRequest.includes("./routing")
@@ -179,12 +231,15 @@ function setupNextIntl(
     const outcome = safeWriteFile(requestPath, requestSrc, {
       backupPath: resolve(backupDir, rel(requestPath)),
     });
-    if (outcome === "written") created.push("i18n/request.ts (migrated prefix → cookie mode)");
+    if (outcome === "written") created.push(`${requestRel} (migrated prefix → cookie mode)`);
   }
-  const localesPath = resolve(i18nDir, "locales.ts");
+  const localesPath = moduleFile(i18nDir, "locales", ts);
+  const localesRel = relPosix(projectRoot, localesPath);
   if (!existsSync(localesPath)) {
-    writeFileSync(localesPath, localesModule(config.sourceLocale, allLocales), "utf-8");
-    created.push("i18n/locales.ts");
+    writeFileSync(localesPath, localesModule(config.sourceLocale, allLocales, ts), "utf-8");
+    created.push(localesRel);
+  } else {
+    syncLocales(localesPath, allLocales, localesRel, created, skipped);
   }
 
   // 2b. Remove a stale next-intl prefix middleware (it 404s in cookie mode).
@@ -222,13 +277,17 @@ function setupNextIntl(
     }
   }
 
-  // 3. Messages directory with source locale JSON.
+  // 3. Messages directory with a catalog for EVERY configured locale (empty until
+  //    translate fills it): the app must load any locale before the first
+  //    translate — prefix mode prerenders /es at build time (R11).
   const messagesDir = resolve(projectRoot, config.output.path);
   mkdirSync(messagesDir, { recursive: true });
-  const sourceLocalePath = resolve(messagesDir, `${config.sourceLocale}.json`);
-  if (!existsSync(sourceLocalePath)) {
-    writeFileSync(sourceLocalePath, "{}\n", "utf-8");
-    created.push(`${config.output.path}/${config.sourceLocale}.json`);
+  for (const locale of allLocales) {
+    const catalogPath = resolve(messagesDir, `${locale}.json`);
+    if (!existsSync(catalogPath)) {
+      writeFileSync(catalogPath, "{}\n", "utf-8");
+      created.push(`${config.output.path}/${locale}.json`);
+    }
   }
 
   // 4. Wrap the root layout with NextIntlClientProvider (safe: backup + re-parse;
@@ -258,7 +317,7 @@ function setupNextIntl(
   const nextConfigPath = findNextConfig(projectRoot);
   if (nextConfigPath) {
     const current = readFileSync(nextConfigPath, "utf-8");
-    const r = addNextIntlPlugin(current);
+    const r = addNextIntlPlugin(current, `./${requestRel}`);
     if (r.changed) {
       const outcome = safeWriteFile(nextConfigPath, r.output, {
         backupPath: resolve(backupDir, rel(nextConfigPath)),
@@ -270,7 +329,7 @@ function setupNextIntl(
       }
     } else if (!r.alreadyInstalled) {
       skipped.push(
-        `${rel(nextConfigPath)} — wrap your config export in createNextIntlPlugin("./i18n/request.ts") manually.`,
+        `${rel(nextConfigPath)} — wrap your config export in createNextIntlPlugin("./${requestRel}") manually.`,
       );
     }
   } else {
@@ -313,8 +372,8 @@ function hasPathAlias(projectRoot: string): boolean {
  * Default runBuild: run the project's Next.js build. Returns true on success.
  * Injected in tests (a real `next build` can't run against a fixture).
  */
-function runNextBuild(projectRoot: string, pm: "pnpm" | "yarn" | "npm", verbose: boolean): boolean {
-  const args = pm === "npm" ? ["run", "build"] : ["build"];
+function runNextBuild(projectRoot: string, pm: PackageManager, verbose: boolean): boolean {
+  const args = pm === "npm" || pm === "bun" ? ["run", "build"] : ["build"];
   try {
     const run = spawnCommand(pm, args);
     execFileSync(run.file, run.args, { cwd: projectRoot, stdio: verbose ? "inherit" : "pipe", shell: run.shell });
@@ -563,14 +622,15 @@ function runGuardedMove(
     }
 
     // Transform the moved root layout into a [locale] layout.
-    const movedLayout = ["layout.tsx", "layout.jsx"]
+    // layout.js too: create-next-app --js (audit C3-4).
+    const movedLayout = ["layout.tsx", "layout.jsx", "layout.js"]
       .map((n) => resolve(localeDir, n))
       .find((p) => existsSync(p));
     if (movedLayout) {
       const result = transformLayoutForPrefix(readFileSync(movedLayout, "utf-8"), layoutRoutingImport);
       if (result.wrapped) {
         writeFileSync(movedLayout, result.output, "utf-8");
-        created.push(`${appDirRel}/[locale]/${movedLayout.endsWith(".jsx") ? "layout.jsx" : "layout.tsx"} (moved + adapted for next-intl)`);
+        created.push(`${appDirRel}/[locale]/${basename(movedLayout)} (moved + adapted for next-intl)`);
       } else {
         skipped.push(
           `${appDirRel}/[locale]/layout — ${result.reason}. Adapt it for next-intl (read locale from params, set <html lang>, wrap with NextIntlClientProvider).`,
@@ -578,10 +638,12 @@ function runGuardedMove(
       }
     } else {
       // No root layout existed; drop in the template so [locale] has one.
-      const layoutPath = resolve(localeDir, "layout.tsx");
-      writeFileSync(layoutPath, localeLayoutTemplate(layoutRoutingImport), "utf-8");
+      const ts = isTypeScriptProject(projectRoot);
+      const layoutName = ts ? "layout.tsx" : "layout.js";
+      const layoutPath = resolve(localeDir, layoutName);
+      writeFileSync(layoutPath, localeLayoutTemplate(layoutRoutingImport, ts), "utf-8");
       writtenFiles.push(layoutPath);
-      created.push(`${appDirRel}/[locale]/layout.tsx`);
+      created.push(`${appDirRel}/[locale]/${layoutName}`);
     }
 
     if (!runBuild(projectRoot)) {
@@ -614,7 +676,7 @@ function runGuardedMove(
 export function setupNextIntlPrefix(
   projectRoot: string,
   config: import("../state/schema.js").TransiaConfig,
-  pm: "pnpm" | "yarn" | "npm",
+  pm: PackageManager,
   options: SetupOptions,
   runBuild?: (projectRoot: string) => boolean,
 ): { installed: string[]; created: string[]; skipped: string[] } {
@@ -685,7 +747,9 @@ export function setupNextIntlPrefix(
   } catch {
     nextMajor = null;
   }
-  const mwFile = middlewareFilename(nextMajor);
+  const ts = isTypeScriptProject(projectRoot);
+  // middleware.ts / proxy.ts — .js in a JavaScript project (C3-4).
+  const mwFile = ts ? middlewareFilename(nextMajor) : middlewareFilename(nextMajor).replace(/\.ts$/, ".js");
   const srcApp = existsSync(resolve(projectRoot, "src", "app"));
   const appDirRel = srcApp ? "src/app" : "app";
   const layoutRoutingImport = srcApp ? "../../../i18n/routing" : "../../i18n/routing";
@@ -707,25 +771,30 @@ export function setupNextIntlPrefix(
 
   // 2. i18n modules at <root>/i18n.
   const i18nDir = resolve(projectRoot, "i18n");
-  writeNew(
-    resolve(i18nDir, "routing.ts"),
-    routingModule(config.sourceLocale, allLocales, "as-needed"),
-    "i18n/routing.ts",
-  );
-  writeNew(resolve(i18nDir, "navigation.ts"), navigationModule(), "i18n/navigation.ts");
-  const requestPath = resolve(i18nDir, "request.ts");
-  if (!existsSync(requestPath)) {
-    writeNew(requestPath, prefixRequestConfig(config.output.path), "i18n/request.ts");
+  const routingPath = moduleFile(i18nDir, "routing", ts);
+  if (existsSync(routingPath)) {
+    syncLocales(routingPath, allLocales, relPosix(projectRoot, routingPath), created, skipped);
   } else {
-    skipped.push("i18n/request.ts exists — ensure it reads `requestLocale` (prefix mode), not a cookie.");
+    writeNew(routingPath, routingModule(config.sourceLocale, allLocales, "as-needed"), relPosix(projectRoot, routingPath));
+  }
+  const navigationPath = moduleFile(i18nDir, "navigation", ts);
+  writeNew(navigationPath, navigationModule(), relPosix(projectRoot, navigationPath));
+  const requestPath = moduleFile(i18nDir, "request", ts);
+  const requestRel = relPosix(projectRoot, requestPath);
+  if (!existsSync(requestPath)) {
+    writeNew(requestPath, prefixRequestConfig(config.output.path), requestRel);
+  } else {
+    skipped.push(`${requestRel} exists — ensure it reads \`requestLocale\` (prefix mode), not a cookie.`);
   }
 
   // 3. middleware.ts (Next <=15) / proxy.ts (Next >=16), next to the app
   //    (project root, or src/ for a src/app project so Next discovers it).
   const mwPath = resolve(mwDir, mwFile);
-  const otherMw = resolve(mwDir, mwFile === "proxy.ts" ? "middleware.ts" : "proxy.ts");
   const mwRel = relative(projectRoot, mwPath);
-  if (!existsSync(mwPath) && !existsSync(otherMw)) {
+  const anyMiddleware = ["middleware", "proxy"].some((b) =>
+    ["ts", "js", "mjs"].some((e) => existsSync(resolve(mwDir, `${b}.${e}`))),
+  );
+  if (!anyMiddleware) {
     mkdirSync(dirname(mwPath), { recursive: true });
     writeFileSync(mwPath, middlewareSource(mwRoutingImport), "utf-8");
     created.push(mwRel);
@@ -734,21 +803,25 @@ export function setupNextIntlPrefix(
     skipped.push(`${mwRel} (or an existing middleware/proxy) — ensure it calls createMiddleware(routing).`);
   }
 
-  // 4. messages dir + source-locale JSON.
+  // 4. messages dir + a catalog for EVERY configured locale (empty until translate
+  //    fills it): `next build` prerenders /es and loads es.json — without it a
+  //    setup --seo --move before the first translate failed and rolled back (R11).
   const messagesDir = resolve(projectRoot, config.output.path);
   mkdirSync(messagesDir, { recursive: true });
-  const sourceLocalePath = resolve(messagesDir, `${config.sourceLocale}.json`);
-  if (!existsSync(sourceLocalePath)) {
-    writeFileSync(sourceLocalePath, "{}\n", "utf-8");
-    created.push(`${config.output.path}/${config.sourceLocale}.json`);
-    artifacts.push(sourceLocalePath);
+  for (const locale of allLocales) {
+    const catalogPath = resolve(messagesDir, `${locale}.json`);
+    if (!existsSync(catalogPath)) {
+      writeFileSync(catalogPath, "{}\n", "utf-8");
+      created.push(`${config.output.path}/${locale}.json`);
+      artifacts.push(catalogPath);
+    }
   }
 
   // 5. next.config: add the next-intl plugin.
   const nextConfigPath = findNextConfig(projectRoot);
   if (nextConfigPath) {
     const current = readFileSync(nextConfigPath, "utf-8");
-    const r = addNextIntlPlugin(current);
+    const r = addNextIntlPlugin(current, `./${requestRel}`);
     if (r.changed) {
       const backupPath = resolve(
         projectRoot,
@@ -765,7 +838,7 @@ export function setupNextIntlPrefix(
       }
     } else if (!r.alreadyInstalled) {
       skipped.push(
-        `${relative(projectRoot, nextConfigPath)} — wrap your config in createNextIntlPlugin("./i18n/request.ts") manually.`,
+        `${relative(projectRoot, nextConfigPath)} — wrap your config in createNextIntlPlugin("./${requestRel}") manually.`,
       );
     }
   } else {
@@ -776,20 +849,18 @@ export function setupNextIntlPrefix(
 
   // 5b. hreflang helper + localized sitemap (needs an absolute origin).
   if (config.siteUrl) {
-    writeNew(
-      resolve(i18nDir, "metadata.ts"),
-      metadataHelperModule(config.siteUrl),
-      "i18n/metadata.ts",
-    );
+    const metadataPath = moduleFile(i18nDir, "metadata", ts);
+    writeNew(metadataPath, metadataHelperModule(config.siteUrl, ts), relPosix(projectRoot, metadataPath));
     const sitemapImportBase = srcApp ? "../../i18n" : "../i18n";
-    const sitemapPath = resolve(appAbs, "sitemap.ts");
+    const sitemapPath = moduleFile(appAbs, "sitemap", ts);
+    const sitemapRel = relPosix(projectRoot, sitemapPath);
     if (existsSync(sitemapPath)) {
-      skipped.push(`${appDirRel}/sitemap.ts exists — add per-locale alternates.languages yourself.`);
+      skipped.push(`${sitemapRel} exists — add per-locale alternates.languages yourself.`);
     } else {
       writeNew(
         sitemapPath,
-        sitemapModule(config.siteUrl, `${sitemapImportBase}/routing`, `${sitemapImportBase}/navigation`),
-        `${appDirRel}/sitemap.ts`,
+        sitemapModule(config.siteUrl, `${sitemapImportBase}/routing`, `${sitemapImportBase}/navigation`, ts),
+        sitemapRel,
       );
     }
   } else {
@@ -815,13 +886,14 @@ export function setupNextIntlPrefix(
   //     never clobber. Only scaffold the [locale] layout template when there is
   //     NO root layout to move — otherwise the printed `git mv app/layout.tsx
   //     app/[locale]/layout.tsx` would collide with a template we just wrote.
-  const hasRootLayout =
-    existsSync(resolve(appAbs, "layout.tsx")) || existsSync(resolve(appAbs, "layout.jsx"));
+  const rootLayoutName = ["layout.tsx", "layout.jsx", "layout.js"].find((n) => existsSync(resolve(appAbs, n)));
+  const hasRootLayout = !!rootLayoutName;
   if (!hasRootLayout) {
+    const layoutName = ts ? "layout.tsx" : "layout.js";
     writeNew(
-      resolve(appAbs, "[locale]", "layout.tsx"),
-      localeLayoutTemplate(layoutRoutingImport),
-      `${appDirRel}/[locale]/layout.tsx`,
+      resolve(appAbs, "[locale]", layoutName),
+      localeLayoutTemplate(layoutRoutingImport, ts),
+      `${appDirRel}/[locale]/${layoutName}`,
     );
   }
 
@@ -833,7 +905,7 @@ export function setupNextIntlPrefix(
     const plan = computeMovePlan(entries, appDirRel);
     if (plan.move.length > 0) {
       const adaptNote = hasRootLayout
-        ? "\n      Then adapt the moved app/[locale]/layout.tsx for next-intl (read `locale` from params, set <html lang>, wrap with <NextIntlClientProvider>)."
+        ? `\n      Then adapt the moved ${appDirRel}/[locale]/${rootLayoutName} for next-intl (read \`locale\` from params, set <html lang>, wrap with <NextIntlClientProvider>).`
         : "";
       skipped.push(
         "To finish prefix routing, move your routes under [locale] (commit/clean first), then run `next build`:\n" +
@@ -896,7 +968,7 @@ function findNextConfig(projectRoot: string): string | null {
 function setupI18next(
   projectRoot: string,
   config: import("../state/schema.js").TransiaConfig,
-  pm: "pnpm" | "yarn" | "npm",
+  pm: PackageManager,
   options: SetupOptions,
 ): { installed: string[]; created: string[]; skipped: string[] } {
   const installed: string[] = [];
@@ -937,17 +1009,21 @@ function setupI18next(
 
   // 2. Create i18n.ts config file
   const srcDir = resolve(projectRoot, "src");
-  const i18nConfigPath = existsSync(srcDir)
-    ? resolve(srcDir, "i18n.ts")
-    : resolve(projectRoot, "i18n.ts");
+  const i18nDirAbs = existsSync(srcDir) ? srcDir : projectRoot;
+  const i18nConfigPath = moduleFile(i18nDirAbs, "i18n", isTypeScriptProject(projectRoot));
+  const i18nRel = relPosix(projectRoot, i18nConfigPath);
   if (!existsSync(i18nConfigPath)) {
-    writeFileSync(
-      i18nConfigPath,
-      generateI18nextConfig(config.sourceLocale, allLocales, config.output.path),
-      "utf-8",
-    );
-    const relativePath = i18nConfigPath.replace(projectRoot + "/", "");
-    created.push(relativePath);
+    // Catalog imports are relative to where i18n.* is actually written (C3-3).
+    let catalogsRel = relPosix(i18nDirAbs, resolve(projectRoot, config.output.path));
+    if (!catalogsRel.startsWith(".")) catalogsRel = `./${catalogsRel}`;
+    writeFileSync(i18nConfigPath, generateI18nextConfig(config.sourceLocale, allLocales, catalogsRel), "utf-8");
+    created.push(i18nRel);
+  } else {
+    const existing = readFileSync(i18nConfigPath, "utf-8");
+    const unwired = allLocales.filter((l) => !existing.includes(`/${l}/translation.json`));
+    if (unwired.length > 0) {
+      skipped.push(`${i18nRel} doesn't load ${unwired.join(", ")} — import their translation.json and add them to \`resources\`.`);
+    }
   }
 
   // 3. Create locale directories with empty translation.json
@@ -981,15 +1057,17 @@ function setupI18next(
 function generateI18nextConfig(
   defaultLocale: string,
   locales: string[],
-  outputPath: string,
+  /** Catalog dir relative to the i18n file (`./locales`, `../locales`). */
+  catalogsRel: string,
 ): string {
   const imports: string[] = [];
   const resources: string[] = [];
 
   for (const locale of locales) {
-    const varName = locale.replace("-", "_");
+    // A valid identifier for ANY tag: zh-Hant-TW → locale_zh_Hant_TW (C3-3).
+    const varName = `locale_${locale.replace(/[^A-Za-z0-9]/g, "_")}`;
     imports.push(
-      `import ${varName} from "../${outputPath}/${locale}/translation.json";`,
+      `import ${varName} from "${catalogsRel}/${locale}/translation.json";`,
     );
     resources.push(`    "${locale}": { translation: ${varName} },`);
   }
@@ -1122,8 +1200,11 @@ export async function setupCommand(
     console.log(
       `  ${chalk.cyan("2.")} Run ${chalk.green("transia apply")} to replace hardcoded strings with t() calls`,
     );
+    const prefix = options.seo || config.routing === "prefix";
     console.log(
-      `  ${chalk.cyan("3.")} Run ${chalk.green("transia widget")} to add the language switcher (it sets the ${chalk.yellow("NEXT_LOCALE")} cookie)`,
+      prefix
+        ? `  ${chalk.cyan("3.")} Run ${chalk.green("transia widget")} to add the language switcher (it switches the /<locale> URL prefix)`
+        : `  ${chalk.cyan("3.")} Run ${chalk.green("transia widget")} to add the language switcher (it sets the ${chalk.yellow("NEXT_LOCALE")} cookie)`,
     );
   } else {
     console.log(

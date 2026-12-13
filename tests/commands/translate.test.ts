@@ -212,3 +212,15 @@ describe("R9 review — command", () => {
     expect(out.join("\n")).toMatch(/REDACTED/);
   });
 });
+
+describe("R11 / C3-10 — locale drift", () => {
+  it("warns when the app's wired locales miss a configured one (run setup to wire it)", async () => {
+    mkdirSync(join(root, "i18n"), { recursive: true });
+    writeFileSync(join(root, "i18n", "routing.ts"), `export const routing = defineRouting({ locales: ["en", "es"], defaultLocale: "en" });\n`);
+    await translateCommand(root, {});
+    const text = out.join("\n");
+    expect(text).toMatch(/i18n\/routing\.ts/);
+    expect(text).toMatch(/\bde\b/);
+    expect(text).toMatch(/transia setup/);
+  });
+});

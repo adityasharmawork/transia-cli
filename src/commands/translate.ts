@@ -1,6 +1,7 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { readCatalogs } from "../output/reader.js";
+import { findLocaleArray } from "../setup/locale-sync.js";
 import { glob } from "glob";
 import ora from "ora";
 import chalk from "chalk";
@@ -52,6 +53,23 @@ export async function translateCommand(
     ? options.target.split(",").map((l) => l.trim())
     : config.targetLocales;
   const providerName = options.provider ?? config.provider.name;
+
+  // Locales added to the config after setup must also be wired into the app
+  // (i18n/locales or i18n/routing) — otherwise they're translated but never
+  // served (audit C3-10). `transia setup` updates those lists in place.
+  for (const base of ["locales", "routing"]) {
+    for (const ext of ["ts", "js", "mjs", "tsx", "jsx"]) {
+      const path = resolve(projectRoot, "i18n", `${base}.${ext}`);
+      if (!existsSync(path)) continue;
+      const wired = findLocaleArray(readFileSync(path, "utf-8"))?.values;
+      const missing = wired ? [config.sourceLocale, ...config.targetLocales].filter((l) => !wired.includes(l)) : [];
+      if (missing.length > 0) {
+        logger.warn(
+          `i18n/${base}.${ext} doesn't list ${missing.join(", ")} — run \`transia setup\` to wire ${missing.length === 1 ? "it" : "them"} into your app.`,
+        );
+      }
+    }
+  }
 
   // Load API key (skip for dry-run and managed provider)
   let apiKey = "";

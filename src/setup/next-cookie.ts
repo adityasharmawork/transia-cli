@@ -41,10 +41,10 @@ export default getRequestConfig(async () => {
 `;
 }
 
-/** Source for `i18n/locales.ts`. */
-export function localesModule(sourceLocale: string, locales: string[]): string {
+/** Source for `i18n/locales.ts` (untyped `.js` for a JavaScript project — C3-4). */
+export function localesModule(sourceLocale: string, locales: string[], typescript = true): string {
   const list = locales.map((l) => `"${l}"`).join(", ");
-  return `export const locales: string[] = [${list}];
+  return `export const locales${typescript ? ": string[]" : ""} = [${list}];
 export const defaultLocale = "${sourceLocale}";
 `;
 }
@@ -280,7 +280,11 @@ export function isHardCodedDir(attr: any): boolean {
   return attr?.value?.type === "StringLiteral";
 }
 
-export function addNextIntlPlugin(source: string): {
+export function addNextIntlPlugin(
+  source: string,
+  /** The request config next-intl should load (`./i18n/request.js` in a JS project). */
+  requestPath = "./i18n/request.ts",
+): {
   output: string;
   changed: boolean;
   alreadyInstalled: boolean;
@@ -399,7 +403,7 @@ export function addNextIntlPlugin(source: string): {
     { pos: directivesEnd, text: pluginImport },
     {
       pos: statementStart,
-      text: `const withNextIntl = createNextIntlPlugin("./i18n/request.ts");\n\n`,
+      text: `const withNextIntl = createNextIntlPlugin(${JSON.stringify(requestPath)});\n\n`,
     },
     { pos: declStart, text: "withNextIntl(" },
     { pos: declEnd, text: ")" },
