@@ -258,3 +258,42 @@ describe("R11 — a locale added AFTER apply is translated (applied strings are 
     expect(calls[0].strings).toHaveLength(3);
   });
 });
+
+describe("R11 follow-up review — edited English copy after apply is never reverted or mistranslated", () => {
+  const editEnglish = () => {
+    const path = join(root, "locales", "en.json");
+    const en = JSON.parse(readFileSync(path, "utf8"));
+    const key = Object.keys(en).find((k) => en[k] === "Welcome home")!;
+    en[key] = "Welcome home, friend";
+    writeFileSync(path, JSON.stringify(en));
+    return key;
+  };
+
+  it("#1 --force after apply keeps the edited English and doesn't re-translate the stale text", async () => {
+    const { applyCommand } = await import("../../src/commands/apply");
+    await translateCommand(root, {});
+    await applyCommand(root, { typecheck: false });
+    const key = editEnglish();
+    calls.length = 0;
+    await translateCommand(root, { force: true });
+    expect(JSON.parse(readFileSync(join(root, "locales", "en.json"), "utf8"))[key]).toBe("Welcome home, friend");
+    expect(calls.flatMap((c) => c.strings.map((s) => s.original))).not.toContain("Welcome home");
+    expect(out.join("\n")).toMatch(/edited/i);
+  });
+
+  it("#2 a new locale never gets a translation of the stale English", async () => {
+    const { applyCommand } = await import("../../src/commands/apply");
+    await translateCommand(root, {});
+    await applyCommand(root, { typecheck: false });
+    const key = editEnglish();
+    const cfg = JSON.parse(readFileSync(join(root, "transia.config.json"), "utf8"));
+    cfg.targetLocales = [...cfg.targetLocales, "fr"];
+    writeFileSync(join(root, "transia.config.json"), JSON.stringify(cfg));
+    calls.length = 0;
+    await translateCommand(root, {});
+    expect(calls.flatMap((c) => c.strings.map((s) => s.original))).not.toContain("Welcome home");
+    const fr = JSON.parse(readFileSync(join(root, "locales", "fr.json"), "utf8"));
+    expect(fr[key]).toBeUndefined();
+    expect(out.join("\n")).toMatch(/edited/i);
+  });
+});

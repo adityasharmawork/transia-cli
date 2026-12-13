@@ -472,6 +472,10 @@ export async function widgetCommand(
     if (synced?.changed) {
       writeFileSync(widgetPath, synced.output, "utf-8");
       created.push(`${relative(projectRoot, widgetPath)} (locales updated: ${allLocales.join(", ")})`);
+    } else if (synced?.extra.length) {
+      logger.info(
+        `${relative(projectRoot, widgetPath)} also offers ${synced.extra.join(", ")}, which transia.config.json doesn't list — kept as is.`,
+      );
     } else if (!synced) {
       logger.warn(`${relative(projectRoot, widgetPath)}: couldn't find its locales list — make sure it lists ${allLocales.join(", ")}.`);
     } else {

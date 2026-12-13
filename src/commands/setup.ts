@@ -103,7 +103,8 @@ function syncLocales(
   if (!r) {
     // `defineRouting({ locales })` with locales imported from ./locales: that
     // module is synced instead.
-    if (!/from\s+["']\.\/locales["']/.test(source)) {
+    // (./locales, ./locales.ts, @/i18n/locales, …)
+    if (!/from\s+["'][^"']*\blocales(?:\.[cm]?[jt]sx?)?["']/.test(source)) {
       skipped.push(`${label} — couldn't find its locales list; make sure it lists ${locales.join(", ")}.`);
     }
     return;

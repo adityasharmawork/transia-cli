@@ -298,3 +298,21 @@ describe("R11 review — minors", () => {
     expect(readFileSync(join(root, "src", "index.js"), "utf8")).toMatch(/import "\.\/i18n";/);
   });
 });
+
+describe("R11 follow-up — locale sync nits", () => {
+  it("keeps CRLF line endings when appending lines", async () => {
+    const { syncLocaleArray } = await import("../../src/setup/locale-sync");
+    const src = "export const locales = [\r\n  \"en\",\r\n  \"es\",\r\n];\r\n";
+    const r = syncLocaleArray(src, ["en", "es", "fr"])!;
+    expect(r.output).toBe("export const locales = [\r\n  \"en\",\r\n  \"es\",\r\n  \"fr\",\r\n];\r\n");
+  });
+
+  it("a routing file importing locales from another path isn't reported as unfixable", () => {
+    const root = jsNextApp({ routing: "prefix" });
+    write(root, "tsconfig.json", "{}");
+    write(root, "i18n/locales.ts", `export const locales: string[] = ["en"];\nexport const defaultLocale = "en";\n`);
+    write(root, "i18n/routing.ts", `import { defineRouting } from "next-intl/routing";\nimport { locales } from "@/i18n/locales";\nexport const routing = defineRouting({ locales, defaultLocale: "en" });\n`);
+    const r = setupNextIntlPrefix(root, config({ routing: "prefix" }) as unknown as TransiaConfig, "npm", { seo: true });
+    expect(r.skipped.join("\n")).not.toMatch(/couldn't find its locales list/);
+  });
+});

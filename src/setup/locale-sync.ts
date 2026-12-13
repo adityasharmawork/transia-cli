@@ -99,15 +99,18 @@ export function syncLocaleArray(
   if (lineEnd !== -1 && lineEnd < closeBracket) {
     const lineStart = source.lastIndexOf("\n", last.start) + 1;
     const indent = /^[ \t]*/.exec(source.slice(lineStart))![0];
+    // Keep the file's line endings: insert before a CRLF's "\r", not between it and "\n".
+    const crlf = source[lineEnd - 1] === "\r";
+    const eol = crlf ? "\r\n" : "\n";
     const trailingComma = /^[ \t]*,/.test(source.slice(last.end, lineEnd));
     let out = source;
-    let at = lineEnd;
+    let at = crlf ? lineEnd - 1 : lineEnd;
     if (!trailingComma) {
       out = out.slice(0, last.end) + "," + out.slice(last.end);
       at += 1;
     }
     const lines = missing.map((l, i) => indent + lit(l) + (trailingComma || i < missing.length - 1 ? "," : ""));
-    out = out.slice(0, at) + "\n" + lines.join("\n") + out.slice(at);
+    out = out.slice(0, at) + eol + lines.join(eol) + out.slice(at);
     return { output: out, changed: true, extra };
   }
   // Single line: append after the last element.

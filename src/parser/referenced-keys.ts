@@ -24,6 +24,12 @@ const IGNORED = [
   "**/coverage/**",
   "**/.git/**",
   "**/.transia-backup/**",
+  // Build / deploy output that can hold stale copies of old keys (R11 review).
+  "**/.vercel/**",
+  "**/.turbo/**",
+  "**/.open-next/**",
+  "**/storybook-static/**",
+  "**/public/**",
 ];
 
 /**

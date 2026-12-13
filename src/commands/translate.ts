@@ -163,37 +163,63 @@ export async function translateCommand(
 
     // Strings already APPLIED (the source now calls t("key")) are still live: a
     // locale added after apply must get them too. Extraction can't see them, so
-    // recover each referenced Transia key's original from state or the source
-    // catalog — only when the key is provably generateKey(original) (R11).
-    const referencedAll = await scanReferencedKeys(projectRoot);
-    if (referencedAll.size > 0) {
-      const known = new Map<string, { original: string; context: string | null; source: string }>();
+    // recover each referenced Transia key's ENGLISH from the source catalog —
+    // after apply that is the only place the copy lives, and the user may have
+    // edited it there — falling back to state only when the catalog lacks the
+    // key. Accepted only when the key is provably generateKey(original) (R11).
+    let referencedAll: Set<string> | null = null;
+    {
+      const fromState = new Map<string, { original: string; context: string | null; source: string }>();
       try {
         for (const [hash, e] of Object.entries(loadState(projectRoot).strings)) {
-          known.set(generateKey(e.original, hash), { original: e.original, context: e.context ?? null, source: e.sources[0] ?? "(applied)" });
+          fromState.set(generateKey(e.original, hash), { original: e.original, context: e.context ?? null, source: e.sources[0] ?? "(applied)" });
         }
       } catch {
-        // No/unreadable state (fresh clone): the source catalog below covers it.
+        // No/unreadable state (fresh clone): the source catalog covers it.
       }
+      let sourceCatalog: Record<string, string> = {};
       try {
-        const sourceCatalog =
+        sourceCatalog =
           readCatalogs(resolve(projectRoot, config.output.path), config.output.format, [config.sourceLocale]).get(config.sourceLocale) ?? {};
-        for (const [key, value] of Object.entries(sourceCatalog)) {
-          if (!known.has(key) && isGeneratedKeyFor(key, value)) known.set(key, { original: value, context: null, source: `(applied) ${key}` });
-        }
       } catch {
         // An unreadable catalog is reported where it's written.
       }
-      let applied = 0;
-      for (const key of referencedAll) {
-        const o = known.get(key);
-        if (!o) continue;
-        const hash = hashString(o.original);
-        if (generateKey(o.original, hash) !== key || allExtracted.has(hash)) continue;
-        allExtracted.set(hash, o);
-        applied++;
+      // Nothing Transia generated could match: skip the project-wide scan.
+      if (fromState.size > 0 || Object.keys(sourceCatalog).some((k) => isGeneratedKeyFor(k, sourceCatalog[k]))) {
+        referencedAll = await scanReferencedKeys(projectRoot);
+        let applied = 0;
+        const edited: string[] = [];
+        for (const key of referencedAll) {
+          const english = sourceCatalog[key];
+          const st = fromState.get(key);
+          let original: string;
+          if (english !== undefined) {
+            if (!isGeneratedKeyFor(key, english)) {
+              // English edited after apply: the key no longer represents this
+              // text. Never translate the stale wording, never overwrite the edit.
+              if (st) edited.push(key);
+              continue;
+            }
+            original = english;
+          } else if (st) {
+            original = st.original;
+          } else {
+            continue;
+          }
+          const hash = hashString(original);
+          if (generateKey(original, hash) !== key || allExtracted.has(hash)) continue;
+          allExtracted.set(hash, { original, context: st?.context ?? null, source: st?.source ?? `(applied) ${key}` });
+          applied++;
+        }
+        if (applied > 0) logger.debug(`Including ${applied} string(s) already applied in source (t("…") calls).`);
+        if (edited.length > 0) {
+          logger.warn(
+            `${edited.length} applied string(s) were edited in ${config.output.path}/${config.sourceLocale}.json after apply ` +
+              `(e.g. "${edited[0]}"): their keys no longer match the text, so Transia leaves them alone — not re-translated, ` +
+              "not overwritten, and not added to new locales. Update the other locale files by hand for those.",
+          );
+        }
       }
-      if (applied > 0) logger.info(`Including ${applied} string(s) already applied in source (t("…") calls).`);
     }
 
     if (allExtracted.size === 0) {
@@ -241,7 +267,7 @@ export async function translateCommand(
     // Keys still referenced ANYWHERE in the project's code (applied t("key")
     // calls, key arrays, custom hooks in .ts files outside include, …): not
     // extracted, but live — --prune must keep them (R2a re-review).
-    const referencedKeys = prune ? referencedAll : new Set<string>();
+    const referencedKeys = prune ? (referencedAll ?? (await scanReferencedKeys(projectRoot))) : new Set<string>();
     // Drop removed strings from state only AFTER the catalogs were written, so
     // an aborted run can't persist a pruned state without the matching catalogs.
     const pruneStateAndSave = (): void => {
