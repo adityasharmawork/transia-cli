@@ -73,7 +73,7 @@ function writeProjectKey(projectRoot: string, apiKey: string): boolean {
     logger.warn(
       ".env.local is a symlink to a shared file, so Transia didn't change it. Set TRANSIA_PROJECT_API_KEY there to this project's new key (shown once in the dashboard).",
     );
-    return false;
+    return true; // it holds a key either way: keep it git-ignored (as init always did)
   }
   let first = true;
   const updated = envContent
@@ -89,10 +89,39 @@ function writeProjectKey(projectRoot: string, apiKey: string): boolean {
 }
 
 /**
+ * Add projectId + publicKey to the committed transia.config.json and change
+ * NOTHING else — re-serializing the parsed config dropped keys like "$schema"
+ * and injected defaults ("exclude", "routing") into the user's file (R13b
+ * review). Falls back to the parsed config if the file can't be read as JSON.
+ */
+function saveProjectIds(projectRoot: string, config: TransiaConfig): void {
+  const path = resolve(projectRoot, "transia.config.json");
+  let raw: Record<string, unknown> | null = null;
+  let text = "";
+  try {
+    text = readFileSync(path, "utf-8");
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) raw = parsed as Record<string, unknown>;
+  } catch {
+    raw = null;
+  }
+  if (!raw) {
+    saveConfig(projectRoot, config);
+    return;
+  }
+  raw.projectId = config.projectId;
+  raw.publicKey = config.publicKey;
+  const indent = /^[ \t]+(?=")/m.exec(text)?.[0] ?? 2;
+  writeFileAtomic.sync(path, JSON.stringify(raw, null, indent) + (text.endsWith("\n") ? "\n" : ""));
+}
+
+/**
  * Register the project on the Transia dashboard: saves projectId + publicKey to
  * the config (safe to commit) and the project API key to .env.local (git-ignored).
- * Throws when the server can't be reached — callers decide how loud to be.
- * Returns whether the secret was written (so .gitignore must cover it).
+ * Throws when registration fails — callers decide how loud to be. The project
+ * exists once this returns, so its ids are saved FIRST: a key that then can't be
+ * written is reported here (where to get it) instead of looking unregistered.
+ * Returns whether .env.local holds a key (so .gitignore must cover it).
  */
 export async function registerProject(projectRoot: string, config: TransiaConfig, name: string): Promise<{ wroteSecret: boolean }> {
   const result = await createProject({
@@ -103,6 +132,14 @@ export async function registerProject(projectRoot: string, config: TransiaConfig
   });
   config.projectId = result.project._id;
   config.publicKey = result.project.publicKey;
-  saveConfig(projectRoot, config);
-  return { wroteSecret: writeProjectKey(projectRoot, result.project.apiKey) };
+  saveProjectIds(projectRoot, config);
+  try {
+    return { wroteSecret: writeProjectKey(projectRoot, result.project.apiKey) };
+  } catch (error) {
+    logger.warn(
+      `Registered on the dashboard, but couldn't write .env.local (${error instanceof Error ? error.message : String(error)}). ` +
+        "Copy this project's API key from the Transia dashboard into .env.local as TRANSIA_PROJECT_API_KEY.",
+    );
+    return { wroteSecret: false };
+  }
 }

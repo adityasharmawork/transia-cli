@@ -87,3 +87,28 @@ describe("A3-13 — copy the heuristics used to skip", () => {
     ]);
   });
 });
+
+describe("A3-13 review follow-ups", () => {
+  it("technical all-caps tokens stay skipped: HTTP methods, currency codes, file types", () => {
+    for (const t of ["GET", "POST", "PUT", "PATCH", "DELETE", "USD", "EUR", "JPY", "SKU", "PDF", "JSON", "CSV", "API", "URL"]) {
+      expect(isTranslatableString(t), t).toBe(false);
+    }
+  });
+
+  it("short codes with a digit are copy again (Q1, A4, V2), as before", () => {
+    for (const t of ["Q1", "A4", "V2"]) expect(isTranslatableString(t), t).toBe(true);
+  });
+
+  it("class lists with modern Tailwind syntax are still class lists", () => {
+    for (const cls of [
+      "flex !p-4",
+      "flex data-[state=open]:bg-accent",
+      "inline-flex items-center has-[>svg]:px-3",
+      "flex group items-center",
+      "flex transform rotate-45",
+      "peer hidden [mask-type:luminance]",
+    ]) {
+      expect(isTranslatableString(cls), cls).toBe(false);
+    }
+  });
+});

@@ -48,7 +48,8 @@ export async function statusCommand(projectRoot: string): Promise<void> {
   for (const { locale, translated, missing } of locales) {
     // Never round a gap up to 100%: 999/1000 shows 99%.
     const pct = translated === total ? 100 : Math.min(99, Math.round((translated / total) * 100));
-    const cell = String(pct + "%").padEnd(colWidths.coverage);
+    // A file that didn't parse contributes no strings: the figure is an upper bound.
+    const cell = String(pct + "%" + (parseErrors > 0 ? "*" : "")).padEnd(colWidths.coverage);
     const coverageStr = pct === 100 ? chalk.green(cell) : pct >= 80 ? chalk.yellow(cell) : chalk.red(cell);
     console.log(
       `| ${locale.padEnd(colWidths.locale)} | ${String(total).padEnd(colWidths.total)} | ${String(translated).padEnd(colWidths.translated)} | ${String(missing).padEnd(colWidths.missing)} | ${coverageStr} |`,
@@ -65,7 +66,9 @@ export async function statusCommand(projectRoot: string): Promise<void> {
   if (locales.some((l) => l.missing > 0)) {
     console.log(`  Run ${chalk.cyan("transia translate")} to fill the gaps.`);
   }
-  if (unused > 0) {
+  // With unparsed files their keys only LOOK unused — and translate refuses
+  // --prune then — so never recommend it (R13b review).
+  if (unused > 0 && parseErrors === 0) {
     console.log(
       chalk.dim(
         `  ${unused} string${unused === 1 ? "" : "s"} in ${config.output.path}/ ${unused === 1 ? "is" : "are"} no longer used in your code — ` +
@@ -74,7 +77,9 @@ export async function statusCommand(projectRoot: string): Promise<void> {
     );
   }
   if (parseErrors > 0) {
-    logger.warn(`${parseErrors} file(s) couldn't be parsed, so their strings aren't counted. Run \`transia translate\` to see which.`);
+    logger.warn(
+      `* ${parseErrors} file(s) couldn't be parsed, so their strings aren't counted. Run \`transia translate\` to see which.`,
+    );
   }
   if (locales.some((l) => l.missing > 0) || unused > 0 || parseErrors > 0) console.log("");
 }

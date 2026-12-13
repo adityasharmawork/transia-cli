@@ -50,7 +50,10 @@ export function mergeCatalogs(
     const merged: Record<string, string> = { ...existingEntries };
 
     for (const [key, value] of Object.entries(generatedEntries)) {
-      if (opts.force || !(key in existingEntries) || opts.overwrite?.get(locale)?.has(key)) {
+      // An empty existing value ("" — e.g. left by i18next-parser for a t("key")
+      // call) is a gap, not a translation: fill it (R13b review).
+      const blank = key in existingEntries && existingEntries[key].trim() === "";
+      if (opts.force || !(key in existingEntries) || blank || opts.overwrite?.get(locale)?.has(key)) {
         merged[key] = value;
       }
     }

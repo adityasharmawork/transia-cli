@@ -14,7 +14,7 @@ import { applyCommand } from "./apply.js";
 import { setupCommand } from "./setup.js";
 import { widgetCommand } from "./widget.js";
 import { requireAuth } from "../api/auth-guard.js";
-import { ExitCode } from "../utils/errors.js";
+import { ExitCode, TransiaError } from "../utils/errors.js";
 import { shouldPromptInteractively } from "../utils/tty.js";
 import {
   detectApplied,
@@ -32,6 +32,8 @@ interface WorkflowState {
   translationsCoverage: number;
   /** Live strings still untranslated, per target locale (only locales with gaps). */
   missing: Array<{ locale: string; missing: number }>;
+  /** Coverage couldn't be measured (e.g. a malformed catalog) — raised after the login check. */
+  coverageError: unknown;
   hasI18nSetup: boolean;
   hasWidget: boolean;
   hasApplied: boolean;
@@ -52,6 +54,7 @@ async function detectWorkflowState(projectRoot: string): Promise<WorkflowState> 
   let hasTranslations = false;
   let translationsCoverage = 0;
   let missing: Array<{ locale: string; missing: number }> = [];
+  let coverageError: unknown = null;
   let hasI18nSetup = false;
   let hasWidget = false;
   let hasApplied = false;
@@ -71,13 +74,19 @@ async function detectWorkflowState(projectRoot: string): Promise<WorkflowState> 
     // 4. Translations — coverage of the strings the code still uses, read from
     // the catalogs. A string deleted from the code no longer counts: it used to
     // keep coverage under 100% forever, looping translate (audit C3-9).
-    const coverage = await computeCoverage(projectRoot, config);
-    const slots = coverage.total * coverage.locales.length;
-    const filled = coverage.locales.reduce((n, l) => n + l.translated, 0);
-    hasTranslations = filled > 0;
-    // Never round a gap up to 100%.
-    translationsCoverage = slots === 0 ? 0 : filled === slots ? 100 : Math.min(99, Math.round((filled / slots) * 100));
-    missing = coverage.locales.filter((l) => l.missing > 0).map(({ locale, missing: m }) => ({ locale, missing: m }));
+    try {
+      const coverage = await computeCoverage(projectRoot, config);
+      const slots = coverage.total * coverage.locales.length;
+      const filled = coverage.locales.reduce((n, l) => n + l.translated, 0);
+      hasTranslations = filled > 0;
+      // Never round a gap up to 100%.
+      translationsCoverage = slots === 0 ? 0 : filled === slots ? 100 : Math.min(99, Math.round((filled / slots) * 100));
+      missing = coverage.locales.filter((l) => l.missing > 0).map(({ locale, missing: m }) => ({ locale, missing: m }));
+    } catch (error) {
+      // A malformed catalog must not hide the login prompt (R13b review): it is
+      // raised once the session is verified.
+      coverageError = error;
+    }
 
     // 5. i18n setup
     const pkgPath = resolve(projectRoot, "package.json");
@@ -112,6 +121,7 @@ async function detectWorkflowState(projectRoot: string): Promise<WorkflowState> 
     hasTranslations,
     translationsCoverage,
     missing,
+    coverageError,
     hasI18nSetup,
     hasWidget,
     hasApplied,
@@ -128,6 +138,8 @@ export interface SmartOptions {
   translated?: boolean;
   /** Internal: dashboard registration was already attempted this run. */
   registrationTried?: boolean;
+  /** Internal: the remaining translation gaps were already reported this run. */
+  gapReported?: boolean;
 }
 
 export async function smartCommand(
@@ -201,21 +213,42 @@ export async function smartCommand(
     return;
   }
 
+  if (state.coverageError) throw state.coverageError;
+
   // State 3: Config exists but the project isn't on the dashboard — init
   // couldn't reach the server. Retry once per run (audit C3-12 / E3-3: init
-  // promised a retry here, but this only debug-logged).
+  // promised a retry here, but this only debug-logged). Only at a real
+  // terminal, asked first: an unattended (CI) registration strands the
+  // one-time project key in a throwaway workspace, and every later run then
+  // hits "name already exists" (R13b review).
   if (!state.hasProjectOnBackend && state.config && !options.registrationTried) {
     options = { ...options, registrationTried: true };
-    try {
-      const { wroteSecret } = await registerProject(projectRoot, state.config, basename(projectRoot));
-      protectGitignore(projectRoot, wroteSecret);
-      console.log(chalk.green("  Registered this project on the Transia dashboard."));
-      console.log("");
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
+    const name = basename(projectRoot);
+    if (process.stdin.isTTY !== true) {
       console.log(
-        chalk.dim(`  This project isn't registered on the Transia dashboard yet (${reason}) — Transia will try again next time you run it.`),
+        chalk.dim("  This project isn't registered on the Transia dashboard yet — run `transia` in a terminal to register it."),
       );
+      console.log("");
+    } else if (await ask(`Register this project on your Transia dashboard as "${name}"?`)) {
+      try {
+        const { wroteSecret } = await registerProject(projectRoot, state.config, name);
+        protectGitignore(projectRoot, wroteSecret);
+        console.log(chalk.green("  Registered this project on the Transia dashboard."));
+      } catch (error) {
+        if (error instanceof TransiaError && error.details?.status === 409) {
+          console.log(
+            chalk.yellow(
+              `  Your Transia dashboard already has a project named "${name}". Put its projectId in transia.config.json ` +
+                "(and its API key in .env.local as TRANSIA_PROJECT_API_KEY), or run `transia init` to register under another name.",
+            ),
+          );
+        } else {
+          const reason = error instanceof Error ? error.message : String(error);
+          console.log(
+            chalk.dim(`  This project isn't registered on the Transia dashboard yet (${reason}) — Transia will try again next time you run it.`),
+          );
+        }
+      }
       console.log("");
     }
   }
@@ -231,14 +264,17 @@ export async function smartCommand(
         );
         return;
       }
-      const total = state.missing.reduce((n, l) => n + l.missing, 0);
-      console.log(
-        chalk.yellow(
-          `  ${total} translation${total === 1 ? " is" : "s are"} still missing (${state.missing.map((l) => `${l.locale}: ${l.missing}`).join(", ")}). ` +
-            "Run `transia status` for details, or `transia translate` to retry.",
-        ),
-      );
-      console.log("");
+      if (!options.gapReported) {
+        options = { ...options, gapReported: true };
+        const total = state.missing.reduce((n, l) => n + l.missing, 0);
+        console.log(
+          chalk.yellow(
+            `  ${total} translation${total === 1 ? " is" : "s are"} still missing (${state.missing.map((l) => `${l.locale}: ${l.missing}`).join(", ")}). ` +
+              "Run `transia status` for details, or `transia translate` to retry.",
+          ),
+        );
+        console.log("");
+      }
     } else {
       if (
         state.config &&

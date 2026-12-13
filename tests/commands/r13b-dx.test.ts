@@ -23,6 +23,18 @@ import { verifyAuth, createProject } from "../../src/api/client";
 import { translateCommand } from "../../src/commands/translate";
 import { setupCommand } from "../../src/commands/setup";
 import { generateKey, hashString } from "../../src/utils/crypto";
+import { TransiaError, ExitCode } from "../../src/utils/errors";
+
+/** Run with stdin as a real terminal (registration only happens there). */
+async function atTty<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = process.stdin.isTTY;
+  Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+  try {
+    return await fn();
+  } finally {
+    Object.defineProperty(process.stdin, "isTTY", { value: prev, configurable: true });
+  }
+}
 
 const key = (s: string) => generateKey(s, hashString(s));
 const CREDS = { authToken: "tok", email: "u@example.test", apiUrl: "https://transia.dev" };
@@ -96,8 +108,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   out = [];
   vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => void out.push(a.join(" ")));
-  vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-  vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  vi.spyOn(process.stdout, "write").mockImplementation((c: any) => (out.push(String(c)), true));
+  vi.spyOn(process.stderr, "write").mockImplementation((c: any) => (out.push(String(c)), true));
   prevHome = process.env.HOME;
   home = mkdtempSync(join(tmpdir(), "transia-r13b-home-"));
   project = mkdtempSync(join(tmpdir(), "transia-r13b-proj-"));
@@ -162,6 +174,8 @@ describe("smart mode (C3-9)", () => {
     expect(translateCommand).toHaveBeenCalledTimes(1);
     expect(setupCommand).toHaveBeenCalled();
     expect(out.join("\n")).toMatch(/1 translation.*still missing.*fr.*transia status/s);
+    // …said once, not at every later step (R13b review).
+    expect(out.join("\n").match(/still missing/g)).toHaveLength(1);
   });
 });
 
@@ -171,7 +185,7 @@ describe("smart mode retries project registration (C3-12 / E3-3)", () => {
     write(".gitignore", "node_modules\n");
     const apiKey = ["trn", "proj", "testvalue"].join("_");
     vi.mocked(createProject).mockResolvedValue({ project: { _id: "proj_new", name: "x", publicKey: "pk_x", apiKey } });
-    await smartCommand(project, { yes: true });
+    await atTty(() => smartCommand(project, { yes: true }));
     expect(createProject).toHaveBeenCalledTimes(1);
     expect(loadConfig(project).projectId).toBe("proj_new");
     expect(readFileSync(join(project, ".env.local"), "utf-8")).toContain(`TRANSIA_PROJECT_API_KEY=${apiKey}`);
@@ -181,10 +195,52 @@ describe("smart mode retries project registration (C3-12 / E3-3)", () => {
   it("an offline retry doesn't stop smart mode, and says it will try again", async () => {
     fixture({ projectId: null });
     vi.mocked(createProject).mockRejectedValue(new Error("fetch failed"));
-    await smartCommand(project, { yes: true });
+    await atTty(() => smartCommand(project, { yes: true }));
     expect(loadConfig(project).projectId).toBeUndefined();
     expect(out.join("\n")).toMatch(/isn't registered.*try again/);
     expect(out.join("\n")).toMatch(/Coverage:/);
+  });
+
+  it("never registers unattended (CI, no terminal) — even with --yes; says how to do it", async () => {
+    // A CI registration strands the one-time key in a throwaway workspace and
+    // every later run hits 409 "name exists" (R13b review, Important).
+    fixture({ projectId: null });
+    await smartCommand(project, { yes: true });
+    expect(createProject).not.toHaveBeenCalled();
+    expect(out.join("\n")).toMatch(/isn't registered.*run `transia` in a terminal/s);
+  });
+
+  it("a name conflict (409) says so instead of promising a retry", async () => {
+    fixture({ projectId: null });
+    vi.mocked(createProject).mockRejectedValue(
+      new TransiaError(ExitCode.GENERAL_ERROR, "API error (409): A project with this name already exists", { status: 409 }),
+    );
+    await atTty(() => smartCommand(project, { yes: true }));
+    const text = out.join("\n");
+    expect(text).toMatch(/already has a project named/);
+    expect(text).not.toMatch(/try again/);
+  });
+
+  it("only projectId/publicKey are added to the committed config — nothing dropped or injected", async () => {
+    fixture({ projectId: null });
+    const cfgPath = join(project, "transia.config.json");
+    const raw = JSON.parse(readFileSync(cfgPath, "utf-8"));
+    writeFileSync(cfgPath, JSON.stringify({ $schema: "https://transia.dev/schema.json", ...raw }, null, 2));
+    vi.mocked(createProject).mockResolvedValue({ project: { _id: "proj_new", name: "x", publicKey: "pk_x", apiKey: "k" } });
+    await atTty(() => smartCommand(project, { yes: true }));
+    const after = JSON.parse(readFileSync(cfgPath, "utf-8"));
+    expect(after).toEqual({ $schema: "https://transia.dev/schema.json", ...raw, projectId: "proj_new", publicKey: "pk_x" });
+  });
+
+  it("registered but .env.local can't be written: kept as registered, says where to get the key", async () => {
+    fixture({ projectId: null });
+    mkdirSync(join(project, ".env.local")); // a directory: the key write fails
+    vi.mocked(createProject).mockResolvedValue({ project: { _id: "proj_new", name: "x", publicKey: "pk_x", apiKey: "k" } });
+    await atTty(() => smartCommand(project, { yes: true }));
+    const text = out.join("\n");
+    expect(loadConfig(project).projectId).toBe("proj_new");
+    expect(text).toMatch(/couldn't write .env.local/);
+    expect(text).not.toMatch(/isn't registered/);
   });
 
   it("doesn't call the server when the project is already registered", async () => {
@@ -201,5 +257,28 @@ describe("interactive init accepts real BCP-47 tags (C3-12)", () => {
     expect(validateLocaleInput("es,not a locale")).toMatch(/Invalid locale: "not a locale"/);
     expect(validateLocaleInput("es,ES")).toMatch(/twice/);
     expect(validateLocaleInput(" , ")).toMatch(/At least one/);
+  });
+});
+
+describe("smart mode — a broken catalog doesn't hide the login prompt (R13b review)", () => {
+  it("logged out + malformed fr.json → the login hint, not a parse error", async () => {
+    fixture();
+    writeFileSync(join(project, "messages/fr.json"), "{ not json");
+    vi.mocked(loadCredentials).mockReturnValue(null);
+    await smartCommand(project, { yes: true });
+    expect(out.join("\n")).toMatch(/not logged in/);
+  });
+});
+
+describe("status with files that don't parse (R13b review)", () => {
+  it("never recommends --prune and never claims a clean 100%", async () => {
+    fixture();
+    // The applied component no longer parses: its key would look 'unused'.
+    write("src/components/Cta.tsx", "export function Cta( {\n");
+    await statusCommand(project);
+    const text = out.join("\n");
+    expect(text).not.toMatch(/--prune/);
+    expect(text).not.toMatch(/\|\s*100%\s*\|/);
+    expect(text).toMatch(/couldn't be parsed/);
   });
 });
