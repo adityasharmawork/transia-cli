@@ -25,12 +25,23 @@ function deleteLocaleFiles(
   const removeIfEmpty = (dir: string): void => {
     if (existsSync(dir) && lstatSync(dir).isDirectory() && readdirSync(dir).length === 0) rmdirSync(dir);
   };
+  // Every file must REALLY live in the output dir: an i18next locale folder (or
+  // a file) can itself be a symlink pointing outside the project (audit C3-14).
+  const realOut = realpathSync(outputDir);
   for (const locale of locales) {
     const file =
       format === "next-intl"
         ? join(outputDir, `${locale}.json`)
         : join(outputDir, locale, "translation.json");
     if (existsSync(file)) {
+      const linked =
+        lstatSync(file).isSymbolicLink() ||
+        (format === "i18next" && lstatSync(join(outputDir, locale)).isSymbolicLink()) ||
+        !isInsideProject(realOut, realpathSync(file));
+      if (linked) {
+        logger.warn(`Left ${file} alone: it is (or sits in) a symlink that may point outside the project.`);
+        continue;
+      }
       unlinkSync(file);
       deleted++;
     }

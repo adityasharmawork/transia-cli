@@ -109,9 +109,12 @@ export type TransiaState = z.infer<typeof TransiaStateSchema>;
 
 // --- Default state ---
 
+/** The state-file version this CLI writes (see state/migrations.ts). */
+export const CURRENT_STATE_VERSION = 2;
+
 export function createEmptyState(): TransiaState {
   return {
-    version: 1,
+    version: CURRENT_STATE_VERSION,
     lastRun: new Date().toISOString(),
     strings: {},
   };

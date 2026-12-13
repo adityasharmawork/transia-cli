@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, appendFileSync } from "node:fs";
+import { existsSync, readFileSync, appendFileSync, writeFileSync } from "node:fs";
 import { resolve, basename } from "node:path";
 import chalk from "chalk";
 import ora from "ora";
@@ -247,7 +247,14 @@ export async function initCommand(
     const envContent = existsSync(envLocalPath)
       ? readFileSync(envLocalPath, "utf-8")
       : "";
-    if (!envContent.includes("TRANSIA_PROJECT_API_KEY")) {
+    const keyLine = /^[ \t]*(?:export[ \t]+)?TRANSIA_PROJECT_API_KEY[ \t]*=.*$/m;
+    if (keyLine.test(envContent)) {
+      // A key from a PREVIOUS registration: this project's key is returned only
+      // once, so it must replace the stale one — usage and managed billing used
+      // to go to the old project (audit C3-8). Other lines are kept.
+      writeFileSync(envLocalPath, envContent.replace(keyLine, `TRANSIA_PROJECT_API_KEY=${result.project.apiKey}`), { mode: 0o600 });
+      logger.info("Replaced TRANSIA_PROJECT_API_KEY in .env.local with this project's key.");
+    } else {
       appendFileSync(
         envLocalPath,
         `\n# Transia project API key (for managed provider)\nTRANSIA_PROJECT_API_KEY=${result.project.apiKey}\n`,

@@ -1,10 +1,10 @@
-import { TransiaStateSchema, type TransiaState } from "./schema.js";
+import { TransiaStateSchema, CURRENT_STATE_VERSION, type TransiaState } from "./schema.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 
 type MigrationFn = (state: Record<string, unknown>) => Record<string, unknown>;
 
-const CURRENT_VERSION = 2;
+const CURRENT_VERSION = CURRENT_STATE_VERSION;
 
 const MIGRATIONS: Record<number, MigrationFn> = {
   // v1 -> v2: the committed locale files become the source of truth; state is
