@@ -61,3 +61,37 @@ describe("C3-14 — reset --output never deletes through a symlinked locale fold
     expect(existsSync(join(root, "locales", "en", "translation.json"))).toBe(false);
   });
 });
+
+describe("R13a review", () => {
+  const cfg = (format: "next-intl" | "i18next") =>
+    JSON.stringify({ version: 2, sourceLocale: "en", targetLocales: ["es"], provider: { name: "gemini" }, include: ["src/**/*.tsx"], output: { format, path: "locales" } });
+
+  it("Important: reset --output with no output dir doesn't crash (fresh project / second reset)", async () => {
+    const root = mk("reset2");
+    writeFileSync(join(root, "transia.config.json"), cfg("next-intl"));
+    writeFileSync(join(root, ".transia-state.json"), "{}");
+    await expect(resetCommand(root, { confirm: true, output: true })).resolves.toBeUndefined();
+    await expect(resetCommand(root, { confirm: true, output: true })).resolves.toBeUndefined();
+  });
+
+  it("re-init replaces EVERY stale key line, keeps `export`, and leaves a symlinked .env.local alone", async () => {
+    const root = mk("init2");
+    writeFileSync(join(root, "package.json"), JSON.stringify({ dependencies: { next: "15.0.0" } }));
+    mkdirSync(join(root, "app"));
+    writeFileSync(join(root, ".env.local"), "export TRANSIA_PROJECT_API_KEY=trn_proj_OLD\nX=1\nTRANSIA_PROJECT_API_KEY=trn_proj_OLDER\n");
+    await initCommand(root, { yes: true });
+    const env = readFileSync(join(root, ".env.local"), "utf8");
+    expect(env).not.toMatch(/OLD/);
+    expect(env).toContain("export TRANSIA_PROJECT_API_KEY=trn_proj_NEW");
+    expect(env).toContain("X=1");
+
+    const shared = mk("shared");
+    writeFileSync(join(shared, ".env.local"), "TRANSIA_PROJECT_API_KEY=trn_proj_SHARED\n");
+    const root2 = mk("init3");
+    writeFileSync(join(root2, "package.json"), JSON.stringify({ dependencies: { next: "15.0.0" } }));
+    mkdirSync(join(root2, "app"));
+    symlinkSync(join(shared, ".env.local"), join(root2, ".env.local"));
+    await initCommand(root2, { yes: true });
+    expect(readFileSync(join(shared, ".env.local"), "utf8")).toBe("TRANSIA_PROJECT_API_KEY=trn_proj_SHARED\n");
+  });
+});

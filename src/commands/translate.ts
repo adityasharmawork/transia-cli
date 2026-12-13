@@ -74,6 +74,11 @@ export async function translateCommand(
           return canonical;
         })
     : config.targetLocales;
+  if (options.target !== undefined && targetLocales.length === 0) {
+    throw new TransiaError(ExitCode.CONFIG_ERROR, `--target needs at least one locale (e.g. --target es,fr).`);
+  }
+  // `es,ES,es` is one locale.
+  targetLocales.splice(0, targetLocales.length, ...new Set(targetLocales));
   const providerName = options.provider ?? config.provider.name;
 
   // Locales added to the config after setup must also be wired into the app
@@ -283,8 +288,19 @@ export async function translateCommand(
     // A file that failed to parse contributed no strings, so pruning now would
     // delete all of its translations. Refuse for this run (R2a review).
     const prune = !!options.prune && parseErrors === 0;
+    // With --prune, every configured locale that HAS a catalog is pruned too —
+    // never creating one for a locale that was never translated (R13a review).
+    const catalogFile = (l: string) =>
+      config.output.format === "next-intl"
+        ? resolve(projectRoot, config.output.path, `${l}.json`)
+        : resolve(projectRoot, config.output.path, l, "translation.json");
     const catalogLocales = (): string[] =>
-      prune ? [...new Set([...config.targetLocales, ...targetLocales])] : targetLocales;
+      prune
+        ? [...new Set([...targetLocales, ...config.targetLocales.filter((l) => existsSync(catalogFile(l)))])]
+        : targetLocales;
+    // A malformed catalog must fail BEFORE the provider is paid, not at the
+    // final write (R13a review): read every catalog this run will merge into.
+    readCatalogs(resolve(projectRoot, config.output.path), config.output.format, [config.sourceLocale, ...catalogLocales()]);
     if (options.prune && !prune) {
       logger.warn(
         `--prune skipped: ${parseErrors} file(s) could not be parsed, so their strings can't be told apart from removed ones. Fix the parse errors and re-run:\n  ` +

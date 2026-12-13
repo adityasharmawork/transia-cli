@@ -30,7 +30,9 @@ export function migrateState(raw: Record<string, unknown>): TransiaState {
   for (let v = startVersion + 1; v <= CURRENT_VERSION; v++) {
     const migrate = MIGRATIONS[v];
     if (migrate) {
-      logger.info(`Migrating state file from v${v - 1} to v${v}...`);
+      // A version stamp, not news: info-level printed it on every run until the
+      // state was next saved (R13a review).
+      logger.debug(`Migrating state file from v${v - 1} to v${v}...`);
       state = migrate(state);
     }
   }

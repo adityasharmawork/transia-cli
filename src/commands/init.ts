@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, appendFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, appendFileSync, lstatSync } from "node:fs";
+import writeFileAtomic from "write-file-atomic";
 import { resolve, basename } from "node:path";
 import chalk from "chalk";
 import ora from "ora";
@@ -247,13 +248,28 @@ export async function initCommand(
     const envContent = existsSync(envLocalPath)
       ? readFileSync(envLocalPath, "utf-8")
       : "";
-    const keyLine = /^[ \t]*(?:export[ \t]+)?TRANSIA_PROJECT_API_KEY[ \t]*=.*$/m;
+    const keyLine = /^([ \t]*(?:export[ \t]+)?)TRANSIA_PROJECT_API_KEY[ \t]*=.*$/gm;
     if (keyLine.test(envContent)) {
-      // A key from a PREVIOUS registration: this project's key is returned only
-      // once, so it must replace the stale one — usage and managed billing used
-      // to go to the old project (audit C3-8). Other lines are kept.
-      writeFileSync(envLocalPath, envContent.replace(keyLine, `TRANSIA_PROJECT_API_KEY=${result.project.apiKey}`), { mode: 0o600 });
-      logger.info("Replaced TRANSIA_PROJECT_API_KEY in .env.local with this project's key.");
+      if (lstatSync(envLocalPath).isSymbolicLink()) {
+        // A shared .env.local (monorepo symlink): never rewrite a file outside
+        // this project — say what to change instead (R13a review).
+        logger.warn(
+          ".env.local is a symlink to a shared file, so Transia didn't change it. Set TRANSIA_PROJECT_API_KEY there to this project's new key (shown once in the dashboard).",
+        );
+      } else {
+        // A key from a PREVIOUS registration: this project's key is returned
+        // only once, so it must replace the stale one — usage and managed
+        // billing used to go to the old project (audit C3-8). Every such line
+        // is replaced (dotenv uses the LAST); `export` is kept; atomic write.
+        let first = true;
+        const updated = envContent.replace(keyLine, (_m, prefix: string) => {
+          if (!first) return "\u0000DROP\u0000";
+          first = false;
+          return `${prefix}TRANSIA_PROJECT_API_KEY=${result.project.apiKey}`;
+        }).replace(/\u0000DROP\u0000\r?\n?/g, "");
+        writeFileAtomic.sync(envLocalPath, updated, { mode: 0o600 });
+        logger.info("Replaced TRANSIA_PROJECT_API_KEY in .env.local with this project's key.");
+      }
     } else {
       appendFileSync(
         envLocalPath,
