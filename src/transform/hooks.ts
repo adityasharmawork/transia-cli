@@ -206,6 +206,8 @@ export function planHooks(
   format: HookFormat,
   /** componentPath -> offset of its first wrapped site (TDZ-safe reuse). */
   firstSiteByComponent: Map<string, number> = new Map(),
+  /** componentPath -> offsets of ALL its wrapped sites. */
+  sitesByComponent: Map<string, number[]> = new Map(),
 ): HookPlan {
   const ast = parseSource(source);
   const eol = detectEol(source);
@@ -278,9 +280,19 @@ export function planHooks(
     if (bodyIsBlock) {
       const existing = existingRootHook(fn, format, hookLocals);
       const firstSite = firstSiteByComponent.get(key) ?? Infinity;
+      // A site in a nested function DECLARATION can run before the hook line —
+      // declarations are hoisted (`const h = renderHeader(); const t = …;`) — so
+      // its offset proves nothing (audit A3-4). Then insert a fresh hook first.
+      const hoisted: Array<[number, number]> = [];
+      path.traverse({
+        FunctionDeclaration(inner: any) {
+          hoisted.push([inner.node.start, inner.node.end]);
+        },
+      });
+      const inHoisted = (sitesByComponent.get(key) ?? []).some((o) => hoisted.some(([a, b]) => o > a && o < b));
       // Reuse only if declared BEFORE every site — else t("…") would run in the
       // binding's temporal dead zone (ReferenceError) (R3 review).
-      if (existing && existing.end <= firstSite && bindingCount(path, existing.name) === 1) {
+      if (existing && !inHoisted && existing.end <= firstSite && bindingCount(path, existing.name) === 1) {
         tNameByComponent.set(key, existing.name);
         continue;
       }
@@ -320,7 +332,8 @@ export function planHooks(
 }
 
 /** Leading comments that must stay first in the file (TS/ESLint/Flow/JSX pragmas). */
-const PRAGMA_COMMENT = /^\s*(@ts-(no)?check|@flow|@jsx|@jsxImportSource|@jsxRuntime|eslint-disable|eslint)\b/;
+// `[\s*]*`: a JSDoc-style block (`/** @jsxImportSource … */`) starts with `*` (A3-9).
+const PRAGMA_COMMENT = /^[\s*]*(@ts-(no)?check|@flow|@jsx|@jsxImportSource|@jsxRuntime|eslint-disable|eslint)\b/;
 
 /**
  * Lay out import statements for the needed specs, inserted AFTER any directive

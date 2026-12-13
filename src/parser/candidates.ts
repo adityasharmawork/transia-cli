@@ -93,6 +93,13 @@ export interface Candidate {
   richTags?: { name: string; openStart: number; openEnd: number; elementName: string; voidTag?: boolean }[];
   /** For metadata: the declaration it belongs to. */
   metadata?: MetadataDecl;
+  /**
+   * Whitespace at the edges of a literal/template value, trimmed from the
+   * message: apply keeps it OUTSIDE the t() call (`\`${t("k")} \``) so the
+   * English render is unchanged (audit A3-1).
+   */
+  edgeLead?: string;
+  edgeTrail?: string;
 }
 
 const COMPARISON_OPERATORS = new Set(["==", "===", "!=", "!==", "<", ">", "<=", ">="]);
@@ -587,6 +594,16 @@ function isHookHost(fnPath: any): boolean {
   const isAsync = !!node.async;
   if (node.type === "FunctionDeclaration") {
     const name = node.id?.name;
+    // A function nested in another one is a component only if it is used ONLY
+    // as a JSX element (`<Row />`). Called directly (`return Empty()`) or passed
+    // as a callback (`items.map(Row)`, `renderItem={Row}`), a hook in it would
+    // run conditionally / once per item (audit A3-8, R10 review). Its sites then
+    // use the parent's hook through the closure.
+    if (name && fnPath.getFunctionParent?.()) {
+      const binding = fnPath.parentPath?.scope?.getBinding(name);
+      const jsxName = (r: any) => r.parent?.type === "JSXOpeningElement" || r.parent?.type === "JSXClosingElement";
+      if (binding?.referencePaths?.some((r: any) => !jsxName(r))) return false;
+    }
     return (
       isHostName(name) ||
       fnPath.parentPath?.node?.type === "ExportDefaultDeclaration" ||
@@ -754,6 +771,15 @@ const FORMAT_METHODS = new Set([
   "format",
 ]);
 
+/**
+ * Names that conventionally hold React NODES (`children`, `icon`, `startIcon`,
+ * `avatar`, `actions`…). next-intl values must be primitives: lifting one into
+ * `t(…, { children })` breaks the type check (and the whole apply) or renders
+ * the key (audit A3-2). Such a sentence falls back to per-node extraction.
+ */
+const REACT_NODE_NAME =
+  /^(?:children|icon|element|node|component|slot|avatar|badge|logo|image|img|content|actions?|extra|prefix|suffix|addon|adornment|leading|trailing|render\w*|trigger)$|(?:Icon|Element|Node|Component|Slot|Avatar|Badge|Logo|Image|Img|Adornment|Content|Trigger)$/;
+
 /** A plain name for a value expression's placeholder (`user.name` → name), or null. */
 function valueNameOf(node: any): string | null {
   if (!node) return null;
@@ -779,7 +805,7 @@ function valueNameOf(node: any): string | null {
  */
 function valueInterpName(expr: any): string | null {
   const plain = valueNameOf(expr);
-  if (plain) return plain;
+  if (plain) return REACT_NODE_NAME.test(plain) ? null : plain;
   if (expr?.type !== "CallExpression" && expr?.type !== "OptionalCallExpression") return null;
   const callee = expr.callee;
   const arg0 = expr.arguments?.[0];
@@ -866,6 +892,25 @@ function parseChoice(node: any, source: string): Choice | null {
 function choiceArgName(choice: Choice): string {
   if (choice.selector.type === "Identifier") return icuArgName(choice.selector.name);
   return choice.kind === "plural" ? "count" : icuArgName(valueNameOf(choice.selector) ?? "value");
+}
+
+/**
+ * Elements whose contents are code or markup, never copy: translating
+ * `<style jsx>{`…`}</style>` breaks styled-jsx, and CSS/JS/commands must not be
+ * machine-translated (audit A3-3). (An inline `<code>` inside a sentence still
+ * travels inside that sentence's rich message.)
+ */
+const NON_COPY_ELEMENTS = new Set(["style", "script", "pre", "code", "kbd", "samp"]);
+
+/** Is `path` inside one of NON_COPY_ELEMENTS (as a child, attribute value or deeper)? */
+function insideNonCopyElement(path: any): boolean {
+  for (let p = path.parentPath; p; p = p.parentPath) {
+    if (p.node?.type === "JSXElement") {
+      const name = p.node.openingElement?.name;
+      if (name?.type === "JSXIdentifier" && NON_COPY_ELEMENTS.has(name.name)) return true;
+    }
+  }
+  return false;
 }
 
 /** Inline line-break elements that may sit inside a sentence (`<br />`). */
@@ -955,6 +1000,8 @@ function runTok(child: any, allowTags: boolean, source = "", choices = false): R
   const nameNode = child.openingElement.name;
   if (nameNode?.type !== "JSXIdentifier" || typeof nameNode.name !== "string") return null;
   const tag = nameNode.name;
+  // A tag name ICU's parser rejects (e.g. `My$Link`) can't be a rich placeholder.
+  if (!/^[A-Za-z][\w.-]*$/.test(tag)) return null;
   if (child.openingElement.selfClosing) {
     return VOID_INLINE.has(tag) ? { kind: "tag", node: child, tag, voidTag: true, inner: [] } : null;
   }
@@ -1374,6 +1421,9 @@ function contentRegion(node: any): [number, number] {
  * in both formats and is never gated here. Defaults to on.
  */
 /** Roles whose message is one raw literal (escaped in record()). */
+/** Roles whose replacement is an expression, so edge whitespace can sit in a template around t(). */
+const EDGE_SAFE_ROLES = new Set<CandidateRole>(["jsx-attr", "jsx-expr-string", "conditional", "template"]);
+
 const LITERAL_ROLES = new Set<CandidateRole>(["jsx-text", "jsx-attr", "jsx-expr-string", "conditional", "metadata"]);
 
 /** Next.js App Router files whose `metadata` export Next reads. */
@@ -1508,6 +1558,20 @@ export function recordCandidates(
   ): void {
     const trimmed = rawValue.trim();
     if (!isTranslatableString(trimmed)) return;
+    // A literal's edit replaces the WHOLE value, but the message is trimmed: keep
+    // its edge whitespace outside t() (expression positions), so "New " + … still
+    // renders its space (audit A3-1). JSX text and run spans are already trimmed
+    // to match their message (entities included); a metadata value has no spot
+    // for the space, so it is left alone.
+    let edgeLead = "";
+    let edgeTrail = "";
+    if (trimmed !== rawValue) {
+      if (role === "metadata") return;
+      if (EDGE_SAFE_ROLES.has(role)) {
+        edgeLead = rawValue.slice(0, rawValue.length - rawValue.trimStart().length);
+        edgeTrail = rawValue.slice(rawValue.trimEnd().length);
+      }
+    }
 
     const line = path.node.loc?.start.line ?? 0;
     const column = path.node.loc?.start.column ?? 0;
@@ -1539,6 +1603,7 @@ export function recordCandidates(
       interpolations: extra.interpolations,
       richTags: extra.richTags,
       ...(extra.metadata ? { metadata: extra.metadata } : {}),
+      ...(edgeLead || edgeTrail ? { edgeLead, edgeTrail } : {}),
     });
   }
 
@@ -1548,6 +1613,9 @@ export function recordCandidates(
   // are suppressed. A run inside an already-claimed region is skipped.
   function recordRunVisitor(path: any): void {
     if (isConsumed(path.node)) return;
+    const own = path.node.openingElement?.name;
+    if (own?.type === "JSXIdentifier" && NON_COPY_ELEMENTS.has(own.name)) return;
+    if (insideNonCopyElement(path)) return;
     // Claim the region whenever a run FORMS (even if the message turns out not to
     // be translatable), matching the old guard: the leaves it spans belong to the
     // run and must not be recorded separately either way. Compound (no markup)
@@ -1630,6 +1698,7 @@ export function recordCandidates(
     JSXText(path: any) {
       const raw: string = path.node.value;
       if (!raw.trim()) return;
+      if (insideNonCopyElement(path)) return;
       // Owned by a joined run (the element/fragment visitor claimed this region);
       // it records the whole run as one message — don't also emit the fragment.
       if (isConsumed(path.node)) return;
@@ -1647,6 +1716,7 @@ export function recordCandidates(
 
     StringLiteral(path: any) {
       if (isConsumed(path.node)) return; // inside a joined run (e.g. a nested tag's attribute)
+      if (insideNonCopyElement(path)) return;
       if (isInsideImport(path)) return;
       if (isInsideSkippableCall(path)) return;
       // E2-4: only a literal whose value renders (or feeds an attribute) is a site.
@@ -1679,8 +1749,75 @@ export function recordCandidates(
       });
     },
 
+    // A3-1: `"Page " + n + " of " + total` renders as ONE string — record it as one
+    // message ("Page {n} of {total}") instead of literals whose edge spaces the
+    // per-literal edits would drop ("Page3of5").
+    BinaryExpression(path: any) {
+      if (path.node.operator !== "+") return;
+      if (path.parent?.type === "BinaryExpression" && path.parent.operator === "+") return; // chain top only
+      if (isConsumed(path.node) || isInsideSkippableCall(path) || insideNonCopyElement(path)) return;
+      const sink = literalSink(path);
+      if (!sink) return;
+      const ops: any[] = [];
+      const flatten = (n: any) => {
+        if (n.type === "BinaryExpression" && n.operator === "+" && !n.extra?.parenthesized) {
+          flatten(n.left);
+          ops.push(n.right);
+        } else ops.push(n);
+      };
+      flatten(path.node);
+      const text = (n: any): string | null =>
+        n.type === "StringLiteral"
+          ? n.value
+          : n.type === "NumericLiteral"
+            ? String(n.value) // folds into the text, as JS concatenation does
+            : n.type === "TemplateLiteral" && n.expressions.length === 0
+              ? n.quasis.map((q: any) => q.value.cooked ?? q.value.raw).join("")
+              : null;
+      // `a + b + " items"` adds numbers first — only a chain that is string
+      // concatenation from its first '+' on is one message.
+      if (text(ops[0]) === null && text(ops[1]) === null) return;
+      if (!ops.some((o) => text(o) !== null && isTranslatableString(text(o)!.trim()))) return;
+      if (ops.some((o) => o.type === "TemplateLiteral" && o.expressions.length > 0)) return;
+      // Every value must be safe to lift: never a React node, a ternary hiding
+      // English, JSX, … (then the literals fall back one by one) (R10 review).
+      if (ops.some((o) => text(o) === null && valueInterpName(o) === null)) return;
+      consumed.push([path.node.start, path.node.end]);
+
+      const raws: RawInterp[] = [];
+      ops.forEach((o, i) => {
+        if (text(o) === null) raws.push({ baseName: valueInterpName(o) ?? `value${i}`, exprStart: o.start, exprEnd: o.end });
+      });
+      const { names, interpolations } = assignInterpNames(raws, source);
+      let message = "";
+      let pending: string | null = null;
+      let k = 0;
+      const flush = (after: boolean) => {
+        if (pending === null) return;
+        message += icu ? escapeIcuText(pending, { after }) : pending;
+        pending = null;
+      };
+      for (const o of ops) {
+        const t = text(o);
+        if (t !== null) {
+          pending = (pending ?? "") + t;
+          continue;
+        }
+        flush(true);
+        message += `{${names[k++]}}`;
+      }
+      flush(false);
+      // i18next isn't ICU: a literal brace would read as a placeholder.
+      if (!icu && ops.some((o) => /[{}]/.test(text(o) ?? ""))) return;
+      record(path.node.start, path.node.end, "template", message, path, {
+        interpolations,
+        attribute: sink.kind === "attr" ? sink.name : undefined,
+      });
+    },
+
     TemplateLiteral(path: any) {
       if (isConsumed(path.node)) return; // inside a joined run
+      if (insideNonCopyElement(path)) return;
       if (isInsideSkippableCall(path)) return;
       if (path.parent?.type === "TaggedTemplateExpression") return;
       const sink = literalSink(path);
@@ -1697,6 +1834,8 @@ export function recordCandidates(
       // Those literals travel inside the ICU argument value instead.
       const staticText = quasis.map((q: any) => q.value.cooked ?? q.value.raw).join("");
       if (staticText.trim().length === 0) return;
+      // i18next isn't ICU: a literal `{curly}` would become an interpolation (R10 review).
+      if (!icu && /[{}]/.test(staticText)) return;
       consumed.push([path.node.start, path.node.end]);
 
       // Disambiguate names the same way the compound path does, so two distinct
