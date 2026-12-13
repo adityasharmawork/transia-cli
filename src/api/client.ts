@@ -122,10 +122,16 @@ export async function apiRequest<T>(
 
   if (!res.ok) {
     if (res.status === 401) {
-      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      const body = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
       // Managed translate also answers 401 for a bad PROJECT key — that's a config
-      // problem, not a logout: keep the session's verification (audit C3-7).
-      if (typeof body.error === "string" && /\bAPI key\b/i.test(body.error) && !/authentication token/i.test(body.error)) {
+      // problem, not a logout: keep the session's verification (audit C3-7). The
+      // server says which credential failed in `code`; older servers only in
+      // prose, so the message match stays as the fallback.
+      const projectKey =
+        body.code !== undefined
+          ? body.code === "project_key_invalid"
+          : typeof body.error === "string" && /\bAPI key\b/i.test(body.error) && !/authentication token/i.test(body.error);
+      if (projectKey) {
         throw new TransiaError(
           ExitCode.CONFIG_ERROR,
           "Transia rejected this project's API key. Check TRANSIA_PROJECT_API_KEY in .env.local (re-run `transia init` to register the project again).",
@@ -141,13 +147,14 @@ export async function apiRequest<T>(
         { status: 401 },
       );
     }
-    const error = await res.json().catch(() => ({ error: "Unknown error" }));
+    const error = (await res.json().catch(() => ({ error: "Unknown error" }))) as { error?: string; code?: string };
     // Carry the HTTP status so callers can tell a reachable server's definitive
-    // rejection (4xx) from a server-side/transport failure (5xx / fetch threw).
+    // rejection (4xx) from a server-side/transport failure (5xx / fetch threw),
+    // and the server's machine-readable code when it sends one.
     throw new TransiaError(
       ExitCode.NETWORK_ERROR,
       `API error (${res.status}): ${error.error || res.statusText}`,
-      { status: res.status },
+      typeof error.code === "string" ? { status: res.status, code: error.code } : { status: res.status },
     );
   }
 

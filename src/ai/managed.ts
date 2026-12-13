@@ -47,6 +47,8 @@ export class ManagedProvider implements AIProvider {
           glossary: request.glossary,
           doNotTranslate: request.doNotTranslate,
           formality: request.formality,
+          // next-intl (ICU) vs i18next: the server applies the matching rules.
+          format: request.format,
         },
       },
     );
