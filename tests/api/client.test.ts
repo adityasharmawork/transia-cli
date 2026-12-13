@@ -161,3 +161,74 @@ describe("R9 / C3-7 — a rejected PROJECT key isn't a logout", () => {
     expect(readVerifyCache()).not.toBeNull();
   });
 });
+
+describe("the server's machine-readable `code` wins over message matching (web contract)", () => {
+  let home: string;
+  let prevHome: string | undefined;
+  beforeEach(async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    prevHome = process.env.HOME;
+    home = mkdtempSync(join(tmpdir(), "transia-client-code-"));
+    process.env.HOME = home;
+  });
+  afterEach(async () => {
+    const { rmSync } = await import("node:fs");
+    vi.unstubAllGlobals();
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const reply = (status: number, body: Record<string, unknown>) =>
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status })));
+
+  it("code project_key_invalid → project-key error, session kept — whatever the message says", async () => {
+    const { recordVerification, readVerifyCache } = await import("../../src/state/verify-cache");
+    recordVerification("secret-token", "u@example.com");
+    reply(401, { error: "Nope", code: "project_key_invalid" });
+    const err = await apiRequest("/api/translate", { method: "POST" }).catch((e) => e);
+    expect(err.code).toBe(3);
+    expect(readVerifyCache()).not.toBeNull();
+  });
+
+  it("code session_invalid → logged out, even if the message mentions an API key", async () => {
+    const { recordVerification, readVerifyCache } = await import("../../src/state/verify-cache");
+    recordVerification("secret-token", "u@example.com");
+    reply(401, { error: "Your API key session expired", code: "session_invalid" });
+    const err = await apiRequest("/api/translate", { method: "POST" }).catch((e) => e);
+    expect(err.code).toBe(2); // AUTH_ERROR
+    expect(readVerifyCache()).toBeNull();
+  });
+
+  it("other errors carry the code for callers (409 project_name_taken)", async () => {
+    reply(409, { error: "A project with this name already exists", code: "project_name_taken" });
+    const err = await apiRequest("/api/cli/projects", { method: "POST" }).catch((e) => e);
+    expect(err.details).toEqual({ status: 409, code: "project_name_taken" });
+  });
+});
+
+describe("managed provider forwards the catalog format (web contract)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("sends format so the server applies the right ICU/i18next rules", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "transia-managed-"));
+    writeFileSync(
+      join(dir, "transia.config.json"),
+      JSON.stringify({ version: 2, sourceLocale: "en", targetLocales: ["es"], provider: { name: "managed" }, include: ["src/**/*.tsx"], output: { format: "i18next", path: "locales" } }),
+    );
+    process.env.TRANSIA_PROJECT_API_KEY = ["trn", "live", "testvalue"].join("_");
+    const sent: any[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_u: string, init: any) => (sent.push(JSON.parse(init.body)), new Response(JSON.stringify({ translations: { k1: "Hola" } })))));
+    try {
+      const { ManagedProvider } = await import("../../src/ai/managed");
+      await new ManagedProvider(dir).translate({ strings: [{ key: "k1", original: "Hello" }], sourceLocale: "en", targetLocale: "es", format: "i18next" });
+      expect(sent[0].format).toBe("i18next");
+    } finally {
+      delete process.env.TRANSIA_PROJECT_API_KEY;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
