@@ -212,3 +212,88 @@ describe("R9 review — command", () => {
     expect(out.join("\n")).toMatch(/REDACTED/);
   });
 });
+
+describe("R11 / C3-10 — locale drift", () => {
+  it("warns when the app's wired locales miss a configured one (run setup to wire it)", async () => {
+    mkdirSync(join(root, "i18n"), { recursive: true });
+    writeFileSync(join(root, "i18n", "routing.ts"), `export const routing = defineRouting({ locales: ["en", "es"], defaultLocale: "en" });\n`);
+    await translateCommand(root, {});
+    const text = out.join("\n");
+    expect(text).toMatch(/i18n\/routing\.ts/);
+    expect(text).toMatch(/\bde\b/);
+    expect(text).toMatch(/transia setup/);
+  });
+});
+
+describe("R11 — a locale added AFTER apply is translated (applied strings are still live)", () => {
+  const addLocale = (l: string) => {
+    const cfg = JSON.parse(readFileSync(join(root, "transia.config.json"), "utf8"));
+    cfg.targetLocales = [...cfg.targetLocales, l];
+    writeFileSync(join(root, "transia.config.json"), JSON.stringify(cfg));
+  };
+
+  it("source rewritten to t() calls: the new locale still gets every string", async () => {
+    const { applyCommand } = await import("../../src/commands/apply");
+    await translateCommand(root, {});
+    await applyCommand(root, { typecheck: false });
+    expect(readFileSync(join(root, "src", "App.tsx"), "utf8")).toMatch(/t\("welcome_home_/);
+    addLocale("fr");
+    calls.length = 0;
+    await translateCommand(root, {});
+    expect(calls.map((c) => c.targetLocale)).toEqual(["fr"]);
+    expect(calls[0].strings.map((s) => s.original).sort()).toEqual(["Get started", "Plans for every team", "Welcome home"]);
+    const fr = JSON.parse(readFileSync(join(root, "locales", "fr.json"), "utf8"));
+    expect(Object.values(fr)).toContain("[fr] Welcome home");
+  });
+
+  it("…also on a fresh clone with no state file (originals come from the source catalog)", async () => {
+    const { applyCommand } = await import("../../src/commands/apply");
+    await translateCommand(root, {});
+    await applyCommand(root, { typecheck: false });
+    unlinkSync(join(root, ".transia-state.json"));
+    addLocale("fr");
+    calls.length = 0;
+    await translateCommand(root, {});
+    expect(calls.map((c) => c.targetLocale)).toEqual(["fr"]);
+    expect(calls[0].strings).toHaveLength(3);
+  });
+});
+
+describe("R11 follow-up review — edited English copy after apply is never reverted or mistranslated", () => {
+  const editEnglish = () => {
+    const path = join(root, "locales", "en.json");
+    const en = JSON.parse(readFileSync(path, "utf8"));
+    const key = Object.keys(en).find((k) => en[k] === "Welcome home")!;
+    en[key] = "Welcome home, friend";
+    writeFileSync(path, JSON.stringify(en));
+    return key;
+  };
+
+  it("#1 --force after apply keeps the edited English and doesn't re-translate the stale text", async () => {
+    const { applyCommand } = await import("../../src/commands/apply");
+    await translateCommand(root, {});
+    await applyCommand(root, { typecheck: false });
+    const key = editEnglish();
+    calls.length = 0;
+    await translateCommand(root, { force: true });
+    expect(JSON.parse(readFileSync(join(root, "locales", "en.json"), "utf8"))[key]).toBe("Welcome home, friend");
+    expect(calls.flatMap((c) => c.strings.map((s) => s.original))).not.toContain("Welcome home");
+    expect(out.join("\n")).toMatch(/edited/i);
+  });
+
+  it("#2 a new locale never gets a translation of the stale English", async () => {
+    const { applyCommand } = await import("../../src/commands/apply");
+    await translateCommand(root, {});
+    await applyCommand(root, { typecheck: false });
+    const key = editEnglish();
+    const cfg = JSON.parse(readFileSync(join(root, "transia.config.json"), "utf8"));
+    cfg.targetLocales = [...cfg.targetLocales, "fr"];
+    writeFileSync(join(root, "transia.config.json"), JSON.stringify(cfg));
+    calls.length = 0;
+    await translateCommand(root, {});
+    expect(calls.flatMap((c) => c.strings.map((s) => s.original))).not.toContain("Welcome home");
+    const fr = JSON.parse(readFileSync(join(root, "locales", "fr.json"), "utf8"));
+    expect(fr[key]).toBeUndefined();
+    expect(out.join("\n")).toMatch(/edited/i);
+  });
+});

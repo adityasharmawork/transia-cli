@@ -9,6 +9,9 @@ import { createRequire } from "node:module";
 import { parse } from "@babel/parser";
 import { execFileSync } from "node:child_process";
 import { spawnCommand } from "../utils/spawn.js";
+import { detectPackageManager, installArgs, type PackageManager } from "../utils/package-manager.js";
+import { syncLocaleArray } from "../setup/locale-sync.js";
+import { isTypeScriptProject } from "../utils/project.js";
 import ora from "ora";
 import chalk from "chalk";
 import { loadConfig } from "../state/manager.js";
@@ -34,27 +37,14 @@ function detectFramework(projectRoot: string): "nextjs" | "react" {
   return "react";
 }
 
-function detectPackageManager(
-  projectRoot: string,
-): "pnpm" | "yarn" | "npm" {
-  if (existsSync(resolve(projectRoot, "pnpm-lock.yaml"))) return "pnpm";
-  if (existsSync(resolve(projectRoot, "yarn.lock"))) return "yarn";
-  return "npm";
-}
-
 function runInstall(
-  pm: "pnpm" | "yarn" | "npm",
+  pm: PackageManager,
   packages: string[],
   projectRoot: string,
   verbose: boolean,
 ): void {
   const cmd = pm;
-  const args =
-    pm === "yarn"
-      ? ["add", ...packages]
-      : pm === "pnpm"
-        ? ["add", ...packages]
-        : ["install", ...packages];
+  const args = installArgs(pm, packages);
   // npm/pnpm/yarn are .cmd shims on Windows (fixed package names only).
   const run = spawnCommand(cmd, args);
   execFileSync(run.file, run.args, {
@@ -202,7 +192,11 @@ export function TransiaLanguageSwitcher() {
   const widgetProps = createI18nextProps({
     locales: [${localesList}],
     currentLanguage: i18n.language,
-    changeLanguage: (lng) => i18n.changeLanguage(lng),
+    // Returns nothing: i18n.changeLanguage resolves to a TFunction, which the
+    // widget's \`void | Promise<void>\` callback type rejects (TS2322) (C3-5).
+    changeLanguage: (lng) => {
+      void i18n.changeLanguage(lng);
+    },
   });
 
   return <TransiaWidget {...widgetProps}${projectIdProp} showBranding />;
@@ -426,7 +420,7 @@ export async function widgetCommand(
   // A JavaScript project (no tsconfig) gets .jsx — a .tsx file there would make
   // Next try to set up TypeScript. An existing component (either extension) is
   // reused, so a re-run never writes a second copy next to the first.
-  const typescript = existsSync(resolve(projectRoot, "tsconfig.json"));
+  const typescript = isTypeScriptProject(projectRoot); // same rule as setup
   const existingWidget = [".tsx", ".jsx"]
     .map((e) => resolve(componentsDir, `TransiaLanguageSwitcher${e}`))
     .find((f) => existsSync(f));
@@ -471,7 +465,22 @@ export async function widgetCommand(
     writeFileSync(widgetPath, widgetContent, "utf-8");
     created.push(`${relative(projectRoot, widgetPath)}${stale ? " (regenerated)" : ""}`);
   } else {
-    logger.info(`${relative(projectRoot, widgetPath)} already exists, skipping.`);
+    // Keep the switcher's locale list in step with the config (locales added
+    // after the widget was generated), editing only that array (C3-10).
+    const existing = readFileSync(widgetPath, "utf-8");
+    const synced = syncLocaleArray(existing, allLocales);
+    if (synced?.changed) {
+      writeFileSync(widgetPath, synced.output, "utf-8");
+      created.push(`${relative(projectRoot, widgetPath)} (locales updated: ${allLocales.join(", ")})`);
+    } else if (synced?.extra.length) {
+      logger.info(
+        `${relative(projectRoot, widgetPath)} also offers ${synced.extra.join(", ")}, which transia.config.json doesn't list — kept as is.`,
+      );
+    } else if (!synced) {
+      logger.warn(`${relative(projectRoot, widgetPath)}: couldn't find its locales list — make sure it lists ${allLocales.join(", ")}.`);
+    } else {
+      logger.info(`${relative(projectRoot, widgetPath)} already exists, skipping.`);
+    }
   }
 
   // 3. Inject widget into layout/app file

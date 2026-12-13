@@ -60,3 +60,21 @@ describe("scanReferencedKeys — the whole project, not just include", () => {
     expect(keys.has("ignored_key_789abc")).toBe(false);
   });
 });
+
+describe("R11 follow-up — build output folders are never scanned for key references", () => {
+  it("ignores .vercel / .turbo / storybook-static / .open-next / public", async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const root = mkdtempSync(join(tmpdir(), "transia-refs-"));
+    try {
+      for (const d of [".vercel/output", ".turbo", "storybook-static", ".open-next", "public"]) {
+        mkdirSync(join(root, d), { recursive: true });
+        writeFileSync(join(root, d, "x.js"), `t("old_key_abcdef")`);
+      }
+      expect([...(await scanReferencedKeys(root))]).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

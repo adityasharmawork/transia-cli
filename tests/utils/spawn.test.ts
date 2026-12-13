@@ -24,3 +24,9 @@ describe("spawnCommand", () => {
     expect(spawnCommand("npm", ["install", "next-intl"], "linux")).toEqual({ file: "npm", args: ["install", "next-intl"], shell: false });
   });
 });
+
+describe("R11 review — bun via npm on Windows is a .cmd shim", () => {
+  it("bun needs a shell on Windows", () => {
+    expect(needsShell("bun", "win32")).toBe(true);
+  });
+});

@@ -111,7 +111,14 @@ describe("widgetCommand end to end (transia-widget already installed)", () => {
     expect(parsesOk(layout)).toBe(true);
   });
 
-  it("JavaScript project (no tsconfig): writes a .jsx component", async () => {
+  it("JavaScript project (no tsconfig, no TS files): writes a .jsx component", async () => {
+    // A real JS app: .tsx files would make it a TypeScript project (Next writes
+    // the tsconfig on first run) — same rule as setup (R11).
+    rmSync(join(root, "app", "layout.tsx"));
+    writeFileSync(
+      join(root, "app", "layout.js"),
+      `export default function RootLayout({ children }) {\n  return (\n    <html>\n      <body>{children}</body>\n    </html>\n  );\n}\n`,
+    );
     await widgetCommand(root, {});
     expect(existsSync(join(root, "components", "TransiaLanguageSwitcher.jsx"))).toBe(true);
     expect(existsSync(join(root, "components", "TransiaLanguageSwitcher.tsx"))).toBe(false);
