@@ -15,6 +15,7 @@ import {
   type ExtractedString as StateExtractedString,
 } from "../state/manager.js";
 import { extractStringsFromSource } from "../parser/extractor.js";
+import { createEmptyState } from "../state/schema.js";
 import { scanReferencedKeys } from "../parser/referenced-keys.js";
 import { generateKey, hashString, isGeneratedKeyFor } from "../utils/crypto.js";
 import { createProvider } from "../ai/provider.js";
@@ -28,7 +29,8 @@ import { loadProjectEnv } from "../utils/env.js";
 import { logUsage } from "../api/client.js";
 import { logger, redact } from "../utils/logger.js";
 import { summarizeBatchFailures } from "../utils/translate-failures.js";
-import { ExitCode } from "../utils/errors.js";
+import { TransiaError, ExitCode } from "../utils/errors.js";
+import { isValidLocale } from "../utils/locale.js";
 
 interface TranslateOptions {
   target?: string;
@@ -50,9 +52,33 @@ export async function translateCommand(
 
   // Load config
   const config = loadConfig(projectRoot);
+  // --target: validated + canonicalized, and only CONFIGURED locales — a raw
+  // value became a file path (`../../escaped` wrote outside the project) and a
+  // case variant (es-mx vs es-MX) a duplicate catalog (audit C3-6).
   const targetLocales = options.target
-    ? options.target.split(",").map((l) => l.trim())
+    ? options.target
+        .split(",")
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => {
+          if (!isValidLocale(l)) {
+            throw new TransiaError(ExitCode.CONFIG_ERROR, `--target "${l}" isn't a valid locale tag (e.g. es, pt-BR, zh-Hant).`);
+          }
+          const canonical = Intl.getCanonicalLocales(l)[0];
+          if (!config.targetLocales.includes(canonical)) {
+            throw new TransiaError(
+              ExitCode.CONFIG_ERROR,
+              `--target "${l}" isn't one of targetLocales (${config.targetLocales.join(", ")}) — add it to transia.config.json first.`,
+            );
+          }
+          return canonical;
+        })
     : config.targetLocales;
+  if (options.target !== undefined && targetLocales.length === 0) {
+    throw new TransiaError(ExitCode.CONFIG_ERROR, `--target needs at least one locale (e.g. --target es,fr).`);
+  }
+  // `es,ES,es` is one locale.
+  targetLocales.splice(0, targetLocales.length, ...new Set(targetLocales));
   const providerName = options.provider ?? config.provider.name;
 
   // Locales added to the config after setup must also be wired into the app
@@ -247,10 +273,14 @@ export async function translateCommand(
 
     // Step 3: Delta detection
     const state = options.force
-      ? { version: 1, lastRun: new Date().toISOString(), strings: {} as any }
+      ? createEmptyState()
       : loadState(projectRoot);
 
     const delta = detectDelta(allExtracted, state);
+
+    // --prune judges EVERY configured locale, even with --target: pruning only
+    // the targeted ones removed a dead key from en.json, after which its copies
+    // in the other locales could never be proven Transia's (audit C3-13).
 
     // Every string in source on THIS run: seeds the source catalog and scopes
     // --prune to Transia keys whose source string is gone (audit BT-3/BT-4).
@@ -258,6 +288,19 @@ export async function translateCommand(
     // A file that failed to parse contributed no strings, so pruning now would
     // delete all of its translations. Refuse for this run (R2a review).
     const prune = !!options.prune && parseErrors === 0;
+    // With --prune, every configured locale that HAS a catalog is pruned too —
+    // never creating one for a locale that was never translated (R13a review).
+    const catalogFile = (l: string) =>
+      config.output.format === "next-intl"
+        ? resolve(projectRoot, config.output.path, `${l}.json`)
+        : resolve(projectRoot, config.output.path, l, "translation.json");
+    const catalogLocales = (): string[] =>
+      prune
+        ? [...new Set([...targetLocales, ...config.targetLocales.filter((l) => existsSync(catalogFile(l)))])]
+        : targetLocales;
+    // A malformed catalog must fail BEFORE the provider is paid, not at the
+    // final write (R13a review): read every catalog this run will merge into.
+    readCatalogs(resolve(projectRoot, config.output.path), config.output.format, [config.sourceLocale, ...catalogLocales()]);
     if (options.prune && !prune) {
       logger.warn(
         `--prune skipped: ${parseErrors} file(s) could not be parsed, so their strings can't be told apart from removed ones. Fix the parse errors and re-run:\n  ` +
@@ -323,7 +366,7 @@ export async function translateCommand(
       if (process.exitCode === ExitCode.PARTIAL_ERROR) process.exitCode = undefined; // nothing left over now
       if (seeded > 0) saveState(projectRoot, state);
       // Merge current state into the existing catalogs (non-destructive).
-      const written = writeMergedCatalogs(projectRoot, state, config, targetLocales, {
+      const written = writeMergedCatalogs(projectRoot, state, config, catalogLocales(), {
         force: !!options.force,
         prune,
         live,
@@ -429,7 +472,7 @@ export async function translateCommand(
     // Step 5: Write output files (merge into existing catalogs, non-destructive)
     const outputSpinner = ora("Writing translation files...").start();
 
-    const written = writeMergedCatalogs(projectRoot, state, config, targetLocales, {
+    const written = writeMergedCatalogs(projectRoot, state, config, catalogLocales(), {
       force: !!options.force,
       prune,
       live,

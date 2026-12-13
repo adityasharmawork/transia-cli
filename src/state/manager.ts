@@ -8,6 +8,7 @@ import {
   type TransiaState,
   type TransiaConfig,
   type StringEntry,
+  CURRENT_STATE_VERSION,
 } from "./schema.js";
 import { migrateState } from "./migrations.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
@@ -104,6 +105,9 @@ export function saveState(
   }
 
   state.lastRun = new Date().toISOString();
+  // Always written at the current version — a v1 stamp made every later command
+  // "migrate" again (audit E3-1).
+  state.version = CURRENT_STATE_VERSION;
   writeFileAtomic.sync(
     statePath,
     JSON.stringify(state, null, 2) + "\n",

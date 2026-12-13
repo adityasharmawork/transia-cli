@@ -22,15 +22,29 @@ function deleteLocaleFiles(
   locales: string[],
 ): number {
   let deleted = 0;
+  // Nothing written yet (fresh project) or already reset: nothing to delete —
+  // and realpathSync below would throw (R13a review).
+  if (!existsSync(outputDir)) return 0;
   const removeIfEmpty = (dir: string): void => {
     if (existsSync(dir) && lstatSync(dir).isDirectory() && readdirSync(dir).length === 0) rmdirSync(dir);
   };
+  // Every file must REALLY live in the output dir: an i18next locale folder (or
+  // a file) can itself be a symlink pointing outside the project (audit C3-14).
+  const realOut = realpathSync(outputDir);
   for (const locale of locales) {
     const file =
       format === "next-intl"
         ? join(outputDir, `${locale}.json`)
         : join(outputDir, locale, "translation.json");
     if (existsSync(file)) {
+      const linked =
+        lstatSync(file).isSymbolicLink() ||
+        (format === "i18next" && lstatSync(join(outputDir, locale)).isSymbolicLink()) ||
+        !isInsideProject(realOut, realpathSync(file));
+      if (linked) {
+        logger.warn(`Left ${file} alone: it is (or sits in) a symlink that may point outside the project.`);
+        continue;
+      }
       unlinkSync(file);
       deleted++;
     }
@@ -155,12 +169,14 @@ export async function resetCommand(
     // Locales dropped from the config aren't deleted (we can't be sure they're
     // ours) — but say so instead of leaving them silently.
     if (existsSync(dir)) {
+      const configured = new Set([config.sourceLocale, ...config.targetLocales]);
       const leftovers = readdirSync(dir).filter((n) => {
         const tag =
           config.output.format === "next-intl"
             ? n.endsWith(".json") ? n.slice(0, -5) : null
             : existsSync(join(dir, n, "translation.json")) ? n : null;
-        return tag !== null && isRealLocaleTag(tag);
+        // A configured locale left because it's a symlink was already reported.
+        return tag !== null && !configured.has(tag) && isRealLocaleTag(tag);
       });
       if (leftovers.length > 0) {
         logger.warn(

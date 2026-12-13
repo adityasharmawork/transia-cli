@@ -297,3 +297,71 @@ describe("R11 follow-up review — edited English copy after apply is never reve
     expect(out.join("\n")).toMatch(/edited/i);
   });
 });
+
+describe("R13a — translate safety", () => {
+  it("E3-1: state is saved at the current version (no 'Migrating…' on every later run)", async () => {
+    await translateCommand(root, {});
+    expect(JSON.parse(readFileSync(join(root, ".transia-state.json"), "utf8")).version).toBe(2);
+    await translateCommand(root, { force: true });
+    expect(JSON.parse(readFileSync(join(root, ".transia-state.json"), "utf8")).version).toBe(2);
+    out.length = 0;
+    await translateCommand(root, {});
+    expect(out.join("\n")).not.toMatch(/Migrating state file/);
+  });
+
+  it("C3-6: --target must be a configured locale (no path escape, no case-variant duplicates)", async () => {
+    await expect(translateCommand(root, { target: "../../escaped" })).rejects.toMatchObject({ code: ExitCode.CONFIG_ERROR });
+    await expect(translateCommand(root, { target: "fr" })).rejects.toThrow(/targetLocales/);
+    await translateCommand(root, { target: "DE" });
+    // (directory listing, not existsSync: macOS's file system is case-insensitive)
+    const { readdirSync } = await import("node:fs");
+    expect(readdirSync(join(root, "locales"))).toContain("de.json");
+    expect(readdirSync(join(root, "locales"))).not.toContain("DE.json");
+  });
+
+  it("R13a review: --target edge inputs — empty is an error, duplicates collapse", async () => {
+    await expect(translateCommand(root, { target: " , " })).rejects.toMatchObject({ code: ExitCode.CONFIG_ERROR });
+    await translateCommand(root, { target: "es,ES,es" });
+    expect(calls.filter((c) => c.targetLocale === "es")).toHaveLength(1);
+    expect(out.join("\n")).not.toMatch(/es, es/);
+  });
+
+  it("R13a review: --prune --target never creates a catalog for an untranslated locale", async () => {
+    const cfg = JSON.parse(readFileSync(join(root, "transia.config.json"), "utf8"));
+    cfg.targetLocales = ["es", "de", "fr"];
+    writeFileSync(join(root, "transia.config.json"), JSON.stringify(cfg));
+    await translateCommand(root, { target: "es,de" });
+    await translateCommand(root, { prune: true, target: "es" });
+    const { readdirSync } = await import("node:fs");
+    expect(readdirSync(join(root, "locales"))).not.toContain("fr.json");
+  });
+
+  it("R13a review: a malformed catalog fails BEFORE anything is paid for", async () => {
+    await translateCommand(root, { target: "es" });
+    writeFileSync(join(root, "locales", "de.json"), "{ not json");
+    writeFileSync(join(root, "src", "App.tsx"), SRC.replace("Welcome home", "Welcome back home"));
+    calls.length = 0;
+    await expect(translateCommand(root, { prune: true, target: "es" })).rejects.toThrow(/de\.json/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("R13a review: an old v1 state file isn't announced as a migration every run", async () => {
+    await translateCommand(root, {});
+    const sp = join(root, ".transia-state.json");
+    writeFileSync(sp, JSON.stringify({ ...JSON.parse(readFileSync(sp, "utf8")), version: 1 }));
+    out.length = 0;
+    await translateCommand(root, {});
+    expect(out.join("\n")).not.toMatch(/Migrating state file/);
+  });
+
+  it("C3-13: --prune with --target still prunes every configured locale (no orphaned keys)", async () => {
+    await translateCommand(root, {});
+    const de0 = JSON.parse(readFileSync(join(root, "locales", "de.json"), "utf8"));
+    const gone = Object.keys(de0).find((k) => de0[k].includes("Get started"))!;
+    writeFileSync(join(root, "src", "App.tsx"), SRC.replace("<button>Get started</button>", ""));
+    await translateCommand(root, { prune: true, target: "es" });
+    for (const l of ["en", "es", "de"]) {
+      expect(JSON.parse(readFileSync(join(root, "locales", `${l}.json`), "utf8"))[gone], l).toBeUndefined();
+    }
+  });
+});

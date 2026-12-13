@@ -1,10 +1,10 @@
-import { TransiaStateSchema, type TransiaState } from "./schema.js";
+import { TransiaStateSchema, CURRENT_STATE_VERSION, type TransiaState } from "./schema.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 
 type MigrationFn = (state: Record<string, unknown>) => Record<string, unknown>;
 
-const CURRENT_VERSION = 2;
+const CURRENT_VERSION = CURRENT_STATE_VERSION;
 
 const MIGRATIONS: Record<number, MigrationFn> = {
   // v1 -> v2: the committed locale files become the source of truth; state is
@@ -30,7 +30,9 @@ export function migrateState(raw: Record<string, unknown>): TransiaState {
   for (let v = startVersion + 1; v <= CURRENT_VERSION; v++) {
     const migrate = MIGRATIONS[v];
     if (migrate) {
-      logger.info(`Migrating state file from v${v - 1} to v${v}...`);
+      // A version stamp, not news: info-level printed it on every run until the
+      // state was next saved (R13a review).
+      logger.debug(`Migrating state file from v${v - 1} to v${v}...`);
       state = migrate(state);
     }
   }
