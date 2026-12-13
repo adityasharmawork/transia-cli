@@ -1747,6 +1747,10 @@ export function recordCandidates(
     // its text would never render (audit A3-7). Runs, chains and templates bail
     // on braces already; plain literals are left in place too.
     if (!icu && LITERAL_ROLES.has(role) && /[{}]/.test(rawValue)) return;
+    // i18next resolves `$t(key)` inside any catalog value as a NESTED
+    // translation: copy that literally says "$t(" would be rewritten at
+    // runtime. Leave it (a joined sentence as a whole) untranslated.
+    if (!icu && rawValue.includes("$t(")) return;
     // A literal's edit replaces the WHOLE value, but the message is trimmed: keep
     // its edge whitespace outside t() (expression positions), so "New " + … still
     // renders its space (audit A3-1). JSX text and run spans are already trimmed

@@ -93,3 +93,16 @@ describe("R14 review — extraction", () => {
     expect(msgsFor("<p>{n === 1 ? \"Un fichier\" : `${n} fichiers`}</p>", "fr")).toEqual(["{count, plural, =1 {Un fichier} other {# fichiers}}"]);
   });
 });
+
+describe("i18next nesting syntax in literal copy (backlog)", () => {
+  it("copy containing $t( is left alone for i18next (it would be resolved as a nested key)", () => {
+    expect(messages(`<p>Call $t(common.save) to nest a key</p>`)).toEqual([]);
+    expect(messages(`<p>Hello {role}, call $t(key) here</p>`).some((m) => m.includes("$t("))).toBe(false);
+    expect(messages(`<input placeholder="Type $t(x) here" />`)).toEqual([]);
+  });
+  it("next-intl is unaffected ($t( is plain text in ICU)", () => {
+    expect(recordCandidates(wrap(`<p>Call $t(common.save) to nest a key</p>`), "C.tsx").map((c) => c.sanitized)).toEqual([
+      "Call $t(common.save) to nest a key",
+    ]);
+  });
+});
