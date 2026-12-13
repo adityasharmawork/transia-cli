@@ -46,8 +46,9 @@ export function extractFromFiles(projectRoot: string, config: TransiaConfig, fil
       relative(projectRoot, file),
       config.apply?.excludeAttributes ?? [],
       {
-        richText: nextIntl, // rich text + ICU plurals are next-intl only
-        plural: nextIntl,
+        richText: nextIntl, // rich text is next-intl only
+        plural: true, // i18next stores plurals as key_one/key_other … (R14)
+        sourceLocale: config.sourceLocale, // must match apply (same hashes)
         icu: nextIntl, // ICU escaping is next-intl only
         includeAttributes: config.apply?.includeAttributes ?? [],
       },

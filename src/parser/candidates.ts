@@ -1,6 +1,7 @@
 import { parse } from "@babel/parser";
 import type { Comment } from "@babel/types";
 import { isTranslatableString } from "./filters.js";
+import { exactStorable } from "../output/plural-rules.js";
 import { sanitizeForPrompt } from "./sanitizer.js";
 import { hashString } from "../utils/crypto.js";
 import { logger } from "../utils/logger.js";
@@ -869,7 +870,49 @@ interface Choice {
   cases: Array<{ key: string; branch: any }>;
 }
 
+/**
+ * Per-file: is the output ICU (next-intl) or i18next? Set by recordCandidates
+ * (synchronous, like activeTrans). i18next stores a plural as key_zero /
+ * key_one / key_other … resolved by Intl.PluralRules, so its choices are
+ * narrower (see finishChoice).
+ */
+let activeIcu = true;
+/** Per-file: the project's source locale (see RecordOptions.sourceLocale). */
+let activeSourceLocale = "en";
+
+/**
+ * i18next can express a plural keyed `=0` (its `_zero`, any language), `=1`
+ * (`_one` where one means exactly 1) and `other` — no select, no `=2`. Arms are
+ * put in canonical order so the catalog, read back, folds to the SAME message
+ * (the key embeds its hash). ICU output passes through unchanged.
+ */
+function finishChoice(choice: Choice | null, source: string): Choice | null {
+  if (!choice || activeIcu) return choice;
+  const order: Record<string, number> = { "=0": 0, "=1": 1, other: 2 };
+  if (choice.kind !== "plural" || choice.cases.some((c) => !(c.key in order))) return null;
+  // The source catalog must hold each exact text losslessly, or it can't be
+  // read back as the same message (R14 review): lv's zero also covers 10–20;
+  // ru's one also 21, 31 … (only a text showing the count fits); ja has no one.
+  for (const c of choice.cases) {
+    if (c.key === "other") continue;
+    const can = exactStorable(activeSourceLocale, c.key as "=0" | "=1");
+    if (can === "no") return null;
+    if (can === "with-count") {
+      const b = c.branch;
+      const shows =
+        b?.type === "TemplateLiteral" &&
+        b.expressions.some((e: any) => source.slice(e.start, e.end) === choice.selectorText);
+      if (!shows) return null;
+    }
+  }
+  return { ...choice, cases: [...choice.cases].sort((a, b) => order[a.key] - order[b.key]) };
+}
+
 function parseChoice(node: any, source: string): Choice | null {
+  return finishChoice(parseChoiceRaw(node, source), source);
+}
+
+function parseChoiceRaw(node: any, source: string): Choice | null {
   const cases: Choice["cases"] = [];
   let kind: Choice["kind"] | null = null;
   let selector: any = null;
@@ -918,6 +961,8 @@ function parseChoice(node: any, source: string): Choice | null {
 
 /** The ICU argument name for a choice selector (kept stable with the F7 plural naming). */
 function choiceArgName(choice: Choice): string {
+  // i18next pluralizes on the option named `count`, whatever the variable is.
+  if (!activeIcu && choice.kind === "plural") return "count";
   if (choice.selector.type === "Identifier") return icuArgName(choice.selector.name);
   return choice.kind === "plural" ? "count" : icuArgName(valueNameOf(choice.selector) ?? "value");
 }
@@ -1216,11 +1261,7 @@ function jsxRunOf(
   }
 
   // i18next isn't ICU: a literal `{`/`}` in joined text would read as a placeholder.
-  if (!icu) {
-    const braces = (list: RunTok[]): boolean =>
-      list.some((t) => (t.kind === "text" && /[{}]/.test(t.text)) || (t.kind === "tag" && braces(t.inner)));
-    if (braces(body)) return null;
-  }
+  if (!icu && i18nextUnsafe(body)) return null;
 
   // At most one choice per sentence (its branches are strings/templates, so any
   // markup is in the shared prefix/suffix and repeats in every branch).
@@ -1262,6 +1303,23 @@ function jsxRunOf(
 }
 
 type ChoiceTok = Extract<RunTok, { kind: "choice" }>;
+
+/**
+ * i18next text is literal, so a joined message can't carry a literal `{`/`}`
+ * (read as a placeholder) — nor, in a plural, a `#` (written as {{count}}).
+ * Scans text everywhere: inside tags and choice branches too.
+ */
+function i18nextUnsafe(list: RunTok[]): boolean {
+  const plural = list.some((t) => t.kind === "choice" && t.choice.kind === "plural");
+  const bad = (l: RunTok[]): boolean =>
+    l.some(
+      (t) =>
+        (t.kind === "text" && (/[{}]/.test(t.text) || (plural && t.text.includes("#")))) ||
+        (t.kind === "tag" && bad(t.inner)) ||
+        (t.kind === "choice" && t.branches.some(bad)),
+    );
+  return bad(list);
+}
 
 /** Is the value `sel` rendered in `list` — directly or inside inline markup
  *  (`<strong>{count}</strong>`, audit A3-13)? */
@@ -1443,20 +1501,25 @@ function pluralBranchText(
   source: string,
   countText: string,
 ): { text: string; hasCountInterp: boolean } | null {
+  // i18next text is literal (never ICU-quoted); a `{`, `}` or `#` in it would be
+  // read as syntax when the catalog is written, so such a branch can't join.
+  const literal = (text: string, after: boolean): string | null =>
+    activeIcu ? escapeIcuText(text, { extra: "#", after }) : /[{}#]/.test(text) ? null : text;
   if (branch?.type === "StringLiteral") {
     // A branch is always followed by its closing `}` → after: true (a trailing
     // apostrophe, e.g. "users'", would otherwise open a quote) (R4 review).
-    return { text: escapeIcuText(branch.value, { extra: "#", after: true }), hasCountInterp: false };
+    const text = literal(branch.value, true);
+    return text === null ? null : { text, hasCountInterp: false };
   }
   if (branch?.type === "TemplateLiteral") {
     const { quasis, expressions } = branch;
     let text = "";
     let hasCountInterp = false;
     for (let i = 0; i < quasis.length; i++) {
-      text += escapeIcuText(quasis[i].value.cooked ?? quasis[i].value.raw, {
-        extra: "#",
-        after: true, // followed by the pound `#` or the branch's closing `}`
-      });
+      // followed by the pound `#` or the branch's closing `}`
+      const part = literal(quasis[i].value.cooked ?? quasis[i].value.raw, true);
+      if (part === null) return null;
+      text += part;
       if (i < expressions.length) {
         if (source.slice(expressions[i].start, expressions[i].end) !== countText) return null;
         text += "#"; // the count — intentional, must stay unescaped
@@ -1595,12 +1658,18 @@ export interface RecordOptions {
   richText?: boolean;
   /**
    * Join a `count === 1 ? singular : plural` ternary into one ICU plural message
-   * (`plural` role, applied via next-intl `t("key", { count })`). next-intl-ONLY,
-   * for the same reasons as `richText`: inline ICU plurals don't survive the
-   * i18next JSON serializer and plain react-i18next uses `_one/_other` key
-   * suffixes. Off → the branches fall back to per-string `conditional`. Default on.
+   * (`plural` role, applied via `t("key", { count })`). For i18next the message
+   * is stored as key_one/key_other … (output/i18next-plural.ts), so only what
+   * those forms can hold joins. Off → the branches fall back to per-string
+   * `conditional`. Default on.
    */
   plural?: boolean;
+  /**
+   * The project's source locale (default "en"). i18next only: an exact `=0` /
+   * `=1` text joins a plural only if that locale's i18next forms can hold it.
+   * Extract and apply must pass the same value (same hashes).
+   */
+  sourceLocale?: string;
   /**
    * Collector: receives a message when the file fails to parse (fatally or with
    * recovered errors). A file whose strings may be missing must block `--prune`.
@@ -1653,6 +1722,8 @@ export function recordCandidates(
 
   const contextComments = collectContextComments(ast.comments);
   activeTrans = collectI18nTrans(ast.program);
+  activeIcu = icu;
+  activeSourceLocale = opts.sourceLocale ?? "en";
 
   function record(
     start: number,
@@ -1748,7 +1819,20 @@ export function recordCandidates(
     }
     // Sentences sharing the element with blocks that can't join them. Each claims
     // only the span of its own children; the separators are visited normally.
-    for (const seg of jsxSegmentRuns(path.node, source, icu, richText, plural)) {
+    let segments = jsxSegmentRuns(path.node, source, icu, richText, plural);
+    // i18next: a ternary that can't join as a plural must still SEPARATE the
+    // sentence around it, as it did before plurals were on — otherwise the whole
+    // sentence fell apart into fragments (R14 review). (next-intl is unchanged.)
+    if (!icu && plural && segments.length === 0) {
+      const plain = jsxRun(path.node, source, icu, richText, false);
+      if (plain) {
+        consumed.push(contentRegion(path.node));
+        recordRun(plain, path);
+        return;
+      }
+      segments = jsxSegmentRuns(path.node, source, icu, richText, false);
+    }
+    for (const seg of segments) {
       consumed.push([seg.regionStart, seg.regionEnd]);
       recordRun(seg, path);
     }
@@ -1974,7 +2058,7 @@ export function recordCandidates(
           else toks.push(tok);
         });
         const choiceToks = toks.filter((t): t is ChoiceTok => t.kind === "choice");
-        if (ok && choiceToks.length === 1 && choiceJoinable(toks, choiceToks[0], source)) {
+        if (ok && choiceToks.length === 1 && (icu || !i18nextUnsafe(toks)) && choiceJoinable(toks, choiceToks[0], source)) {
           const { message, interpolations } = renderRun(toks, choiceToks[0], source, icu);
           record(path.node.start, path.node.end, "template", message, path, { interpolations, attribute });
           return;

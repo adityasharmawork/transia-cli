@@ -35,6 +35,8 @@ export interface TransformOptions {
   excludeAttributes?: string[];
   /** Extra copy attributes to translate (config: apply.includeAttributes). */
   includeAttributes?: string[];
+  /** config.sourceLocale — must match extraction (i18next plural forms; same hashes). */
+  sourceLocale?: string;
 }
 
 export interface TransformResult {
@@ -118,11 +120,13 @@ export function transformSource(
 ): TransformResult {
   const exclude = opts.excludeAttributes ?? [];
   const include = opts.includeAttributes ?? [];
-  // Rich text (t.rich) and ICU plurals are next-intl-only; i18next falls back.
+  // Rich text (t.rich) is next-intl-only; plurals work in both (i18next stores
+  // them as key_one/key_other …, see output/i18next-plural.ts).
   const nextIntl = opts.format === "next-intl";
   const candidates = recordCandidates(source, filePath, {
     richText: nextIntl,
-    plural: nextIntl,
+    plural: true,
+    sourceLocale: opts.sourceLocale,
     icu: nextIntl, // must match the extract side (same hashes)
   });
 
@@ -333,6 +337,7 @@ export async function applyCommand(
         format,
         excludeAttributes,
         includeAttributes,
+        sourceLocale: config.sourceLocale,
       });
     } catch (error) {
       skippedFiles.push(relPath);
