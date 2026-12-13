@@ -35,6 +35,8 @@ export interface TransformOptions {
   excludeAttributes?: string[];
   /** Extra copy attributes to translate (config: apply.includeAttributes). */
   includeAttributes?: string[];
+  /** config.sourceLocale — must match extraction (i18next plural forms; same hashes). */
+  sourceLocale?: string;
 }
 
 export interface TransformResult {
@@ -124,6 +126,7 @@ export function transformSource(
   const candidates = recordCandidates(source, filePath, {
     richText: nextIntl,
     plural: true,
+    sourceLocale: opts.sourceLocale,
     icu: nextIntl, // must match the extract side (same hashes)
   });
 
@@ -334,6 +337,7 @@ export async function applyCommand(
         format,
         excludeAttributes,
         includeAttributes,
+        sourceLocale: config.sourceLocale,
       });
     } catch (error) {
       skippedFiles.push(relPath);

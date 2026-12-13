@@ -194,14 +194,16 @@ function setEntry(
  * string or suffix keys from before) are replaced, never left beside it.
  */
 function setI18nextEntry(tree: Record<string, unknown>, key: string, value: string, locale: string): void {
-  const forms = toI18nextPluralEntries(value, locale);
+  const plural = toI18nextPluralEntries(value, locale);
   for (const k of pluralSuffixKeys(key)) deleteEntry(tree, k, "i18next", false);
-  if (!forms) {
+  if (!plural) {
     setEntry(tree, key, toI18nextInterp(value), "i18next");
     return;
   }
-  deleteEntry(tree, key, "i18next", false);
-  for (const [category, text] of Object.entries(forms)) setEntry(tree, `${key}_${category}`, text, "i18next");
+  // The base key holds `other`: i18next's fallback for a missing category and
+  // for a non-number count (it would otherwise render the raw key).
+  setEntry(tree, key, plural.base, "i18next");
+  for (const [category, text] of Object.entries(plural.forms)) setEntry(tree, `${key}_${category}`, text, "i18next");
 }
 
 function deleteEntry(tree: Record<string, unknown>, key: string, format: OutputFormat, withPluralForms = true): void {
