@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import type { OutputFormat } from "./formats.js";
+import { foldI18nextPlurals } from "./i18next-plural.js";
 
 /**
  * Read the existing on-disk translation catalogs.
@@ -77,10 +78,12 @@ export function readCatalogFiles(
       );
     }
     const raw = parsed as Record<string, unknown>;
+    // i18next plurals are stored as key_one / key_other …: fold them back into
+    // the one message Transia keeps per key (R14).
     const flat =
       format === "next-intl"
         ? toStringRecord(raw)
-        : fromI18nextInterp(flattenCatalog(raw));
+        : foldI18nextPlurals(fromI18nextInterp(flattenCatalog(raw)), locale);
 
     catalogs.set(locale, { raw, flat });
   }

@@ -869,7 +869,32 @@ interface Choice {
   cases: Array<{ key: string; branch: any }>;
 }
 
+/**
+ * Per-file: is the output ICU (next-intl) or i18next? Set by recordCandidates
+ * (synchronous, like activeTrans). i18next stores a plural as key_zero /
+ * key_one / key_other … resolved by Intl.PluralRules, so its choices are
+ * narrower (see finishChoice).
+ */
+let activeIcu = true;
+
+/**
+ * i18next can express a plural keyed `=0` (its `_zero`, any language), `=1`
+ * (`_one` where one means exactly 1) and `other` — no select, no `=2`. Arms are
+ * put in canonical order so the catalog, read back, folds to the SAME message
+ * (the key embeds its hash). ICU output passes through unchanged.
+ */
+function finishChoice(choice: Choice | null): Choice | null {
+  if (!choice || activeIcu) return choice;
+  const order: Record<string, number> = { "=0": 0, "=1": 1, other: 2 };
+  if (choice.kind !== "plural" || choice.cases.some((c) => !(c.key in order))) return null;
+  return { ...choice, cases: [...choice.cases].sort((a, b) => order[a.key] - order[b.key]) };
+}
+
 function parseChoice(node: any, source: string): Choice | null {
+  return finishChoice(parseChoiceRaw(node, source));
+}
+
+function parseChoiceRaw(node: any, source: string): Choice | null {
   const cases: Choice["cases"] = [];
   let kind: Choice["kind"] | null = null;
   let selector: any = null;
@@ -918,6 +943,8 @@ function parseChoice(node: any, source: string): Choice | null {
 
 /** The ICU argument name for a choice selector (kept stable with the F7 plural naming). */
 function choiceArgName(choice: Choice): string {
+  // i18next pluralizes on the option named `count`, whatever the variable is.
+  if (!activeIcu && choice.kind === "plural") return "count";
   if (choice.selector.type === "Identifier") return icuArgName(choice.selector.name);
   return choice.kind === "plural" ? "count" : icuArgName(valueNameOf(choice.selector) ?? "value");
 }
@@ -1216,11 +1243,7 @@ function jsxRunOf(
   }
 
   // i18next isn't ICU: a literal `{`/`}` in joined text would read as a placeholder.
-  if (!icu) {
-    const braces = (list: RunTok[]): boolean =>
-      list.some((t) => (t.kind === "text" && /[{}]/.test(t.text)) || (t.kind === "tag" && braces(t.inner)));
-    if (braces(body)) return null;
-  }
+  if (!icu && i18nextUnsafe(body)) return null;
 
   // At most one choice per sentence (its branches are strings/templates, so any
   // markup is in the shared prefix/suffix and repeats in every branch).
@@ -1262,6 +1285,23 @@ function jsxRunOf(
 }
 
 type ChoiceTok = Extract<RunTok, { kind: "choice" }>;
+
+/**
+ * i18next text is literal, so a joined message can't carry a literal `{`/`}`
+ * (read as a placeholder) — nor, in a plural, a `#` (written as {{count}}).
+ * Scans text everywhere: inside tags and choice branches too.
+ */
+function i18nextUnsafe(list: RunTok[]): boolean {
+  const plural = list.some((t) => t.kind === "choice" && t.choice.kind === "plural");
+  const bad = (l: RunTok[]): boolean =>
+    l.some(
+      (t) =>
+        (t.kind === "text" && (/[{}]/.test(t.text) || (plural && t.text.includes("#")))) ||
+        (t.kind === "tag" && bad(t.inner)) ||
+        (t.kind === "choice" && t.branches.some(bad)),
+    );
+  return bad(list);
+}
 
 /** Is the value `sel` rendered in `list` — directly or inside inline markup
  *  (`<strong>{count}</strong>`, audit A3-13)? */
@@ -1443,20 +1483,25 @@ function pluralBranchText(
   source: string,
   countText: string,
 ): { text: string; hasCountInterp: boolean } | null {
+  // i18next text is literal (never ICU-quoted); a `{`, `}` or `#` in it would be
+  // read as syntax when the catalog is written, so such a branch can't join.
+  const literal = (text: string, after: boolean): string | null =>
+    activeIcu ? escapeIcuText(text, { extra: "#", after }) : /[{}#]/.test(text) ? null : text;
   if (branch?.type === "StringLiteral") {
     // A branch is always followed by its closing `}` → after: true (a trailing
     // apostrophe, e.g. "users'", would otherwise open a quote) (R4 review).
-    return { text: escapeIcuText(branch.value, { extra: "#", after: true }), hasCountInterp: false };
+    const text = literal(branch.value, true);
+    return text === null ? null : { text, hasCountInterp: false };
   }
   if (branch?.type === "TemplateLiteral") {
     const { quasis, expressions } = branch;
     let text = "";
     let hasCountInterp = false;
     for (let i = 0; i < quasis.length; i++) {
-      text += escapeIcuText(quasis[i].value.cooked ?? quasis[i].value.raw, {
-        extra: "#",
-        after: true, // followed by the pound `#` or the branch's closing `}`
-      });
+      // followed by the pound `#` or the branch's closing `}`
+      const part = literal(quasis[i].value.cooked ?? quasis[i].value.raw, true);
+      if (part === null) return null;
+      text += part;
       if (i < expressions.length) {
         if (source.slice(expressions[i].start, expressions[i].end) !== countText) return null;
         text += "#"; // the count — intentional, must stay unescaped
@@ -1653,6 +1698,7 @@ export function recordCandidates(
 
   const contextComments = collectContextComments(ast.comments);
   activeTrans = collectI18nTrans(ast.program);
+  activeIcu = icu;
 
   function record(
     start: number,
@@ -1974,7 +2020,7 @@ export function recordCandidates(
           else toks.push(tok);
         });
         const choiceToks = toks.filter((t): t is ChoiceTok => t.kind === "choice");
-        if (ok && choiceToks.length === 1 && choiceJoinable(toks, choiceToks[0], source)) {
+        if (ok && choiceToks.length === 1 && (icu || !i18nextUnsafe(toks)) && choiceJoinable(toks, choiceToks[0], source)) {
           const { message, interpolations } = renderRun(toks, choiceToks[0], source, icu);
           record(path.node.start, path.node.end, "template", message, path, { interpolations, attribute });
           return;

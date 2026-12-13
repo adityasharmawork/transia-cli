@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import type { TransiaState, TransiaConfig } from "../state/schema.js";
 import { generateKey, isGeneratedKeyFor } from "../utils/crypto.js";
 import { readCatalogFiles } from "./reader.js";
+import { toI18nextPluralEntries, pluralSuffixKeys } from "./i18next-plural.js";
 import { mergeCatalogs, type MergeOptions } from "./merge.js";
 import { writeOutputFiles } from "./writer.js";
 
@@ -147,7 +148,8 @@ export function writeMergedCatalogs(
         // Never replace a non-string the user put at this key (the flat view
         // only sees strings, so it looks absent) — even with --force.
         if (format === "next-intl" && Object.hasOwn(tree, key) && typeof tree[key] !== "string") continue;
-        setEntry(tree, key, format === "i18next" ? toI18nextInterp(value) : value, format);
+        if (format === "i18next") setI18nextEntry(tree, key, value, locale);
+        else setEntry(tree, key, value, format);
       }
     }
     for (const key of Object.keys(before)) {
@@ -186,11 +188,29 @@ function setEntry(
   node[parts[parts.length - 1]] = value;
 }
 
-function deleteEntry(tree: Record<string, unknown>, key: string, format: OutputFormat): void {
+/**
+ * i18next: a plural message is stored as key_one / key_other … (R14); anything
+ * else as one string with {{x}} interpolation. Stale forms of the key (a plain
+ * string or suffix keys from before) are replaced, never left beside it.
+ */
+function setI18nextEntry(tree: Record<string, unknown>, key: string, value: string, locale: string): void {
+  const forms = toI18nextPluralEntries(value, locale);
+  for (const k of pluralSuffixKeys(key)) deleteEntry(tree, k, "i18next", false);
+  if (!forms) {
+    setEntry(tree, key, toI18nextInterp(value), "i18next");
+    return;
+  }
+  deleteEntry(tree, key, "i18next", false);
+  for (const [category, text] of Object.entries(forms)) setEntry(tree, `${key}_${category}`, text, "i18next");
+}
+
+function deleteEntry(tree: Record<string, unknown>, key: string, format: OutputFormat, withPluralForms = true): void {
   if (format === "next-intl") {
     delete tree[key];
     return;
   }
+  // A removed i18next plural takes all of its forms with it.
+  if (withPluralForms) for (const k of pluralSuffixKeys(key)) deleteEntry(tree, k, format, false);
   const parts = key.split(".");
   let node: unknown = tree;
   for (const part of parts.slice(0, -1)) {

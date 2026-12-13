@@ -118,11 +118,12 @@ export function transformSource(
 ): TransformResult {
   const exclude = opts.excludeAttributes ?? [];
   const include = opts.includeAttributes ?? [];
-  // Rich text (t.rich) and ICU plurals are next-intl-only; i18next falls back.
+  // Rich text (t.rich) is next-intl-only; plurals work in both (i18next stores
+  // them as key_one/key_other …, see output/i18next-plural.ts).
   const nextIntl = opts.format === "next-intl";
   const candidates = recordCandidates(source, filePath, {
     richText: nextIntl,
-    plural: nextIntl,
+    plural: true,
     icu: nextIntl, // must match the extract side (same hashes)
   });
 

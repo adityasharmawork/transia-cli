@@ -1,5 +1,6 @@
 import { parse, TYPE, type MessageFormatElement } from "@formatjs/icu-messageformat-parser";
 import { logger } from "../utils/logger.js";
+import { oneIsExactlyOne, oneMembers, splitPlural } from "./plural-rules.js";
 
 export interface ValidationResult {
   valid: boolean;
@@ -153,7 +154,10 @@ export function validateTranslation(
           } catch {
             required = []; // unknown locale → skip the category check rather than throw
           }
-          const missingCats = required.filter((c) => !translatedCats.has(c));
+          // `=1` covers `one` where one means exactly 1 (es, de, pl) — the same
+          // rule as the ICU path; not in fr/ru, where one is more than 1 (R14).
+          const exactOne = /(^|[\s,])=1\s*\{/.test(translated) && oneIsExactlyOne(targetLocale);
+          const missingCats = required.filter((c) => !translatedCats.has(c) && !(c === "one" && exactOne));
           if (missingCats.length > 0) {
             warnings.push(
               `"${key}": plural translation missing ${targetLocale} categor${
@@ -179,6 +183,19 @@ export function validateTranslation(
       );
     }
 
+  }
+
+  // A LITERAL `one` form ("Одно сообщение") where the locale's `one` also
+  // covers 21, 31 … (ru, uk, hr) or 0 (fr) reads "one" for those counts — real
+  // model output (R14). Both formats; the i18next writer avoids using it.
+  if (targetLocale && PLURAL_HEADER.test(original)) {
+    const one = splitPlural(translated)?.arms.get("one");
+    const others = oneMembers(targetLocale).filter((n) => n !== 1);
+    if (one !== undefined && !one.includes("#") && others.length > 0) {
+      warnings.push(
+        `"${key}": the "one" form has no # — in ${targetLocale} it is also used for ${others.slice(0, 3).join(", ")}${others.length > 3 ? " …" : ""}, which would read as one; write it with #`,
+      );
+    }
   }
 
   // Suspiciously long translation
@@ -365,14 +382,3 @@ function requiredCategories(locale: string): readonly string[] {
   }
 }
 
-/** True if the locale's `one` category means exactly 1 among whole numbers 0–1000. */
-function oneIsExactlyOne(locale: string): boolean {
-  try {
-    const pr = new Intl.PluralRules(locale);
-    if (pr.select(1) !== "one") return false;
-    for (let n = 0; n <= 1000; n++) if (n !== 1 && pr.select(n) === "one") return false;
-    return true;
-  } catch {
-    return false;
-  }
-}
