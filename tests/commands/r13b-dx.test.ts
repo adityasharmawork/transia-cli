@@ -193,3 +193,13 @@ describe("smart mode retries project registration (C3-12 / E3-3)", () => {
     expect(createProject).not.toHaveBeenCalled();
   });
 });
+
+describe("interactive init accepts real BCP-47 tags (C3-12)", () => {
+  it("zh-Hans, es-419, zh-Hant-TW are valid; garbage and canonical duplicates are not", async () => {
+    const { validateLocaleInput } = await vi.importActual<typeof import("../../src/commands/init")>("../../src/commands/init");
+    expect(validateLocaleInput("es, zh-Hans, es-419, zh-Hant-TW")).toBe(true);
+    expect(validateLocaleInput("es,not a locale")).toMatch(/Invalid locale: "not a locale"/);
+    expect(validateLocaleInput("es,ES")).toMatch(/twice/);
+    expect(validateLocaleInput(" , ")).toMatch(/At least one/);
+  });
+});

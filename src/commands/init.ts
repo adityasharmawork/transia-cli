@@ -8,12 +8,33 @@ import { createDefaultConfig } from "../state/schema.js";
 import { registerProject, protectGitignore } from "../setup/register.js";
 import { logger } from "../utils/logger.js";
 import { shouldPromptInteractively } from "../utils/tty.js";
+import { isValidLocale } from "../utils/locale.js";
 
 interface InitOptions {
   yes?: boolean;
 }
 
-const LOCALE_RE = /^[a-z]{2}(-[A-Z]{2})?$/;
+/**
+ * Validate the comma-separated target locales typed at init. Any BCP-47 tag
+ * the config accepts is valid — zh-Hans, es-419, zh-Hant-TW (audit C3-12: a
+ * `^[a-z]{2}(-[A-Z]{2})?$` regex rejected them here while the config allowed
+ * them). Tags that canonicalize to the same locale (es, ES) are a duplicate.
+ */
+export function validateLocaleInput(value: string): true | string {
+  const locales = value
+    .split(",")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (locales.length === 0) return "At least one locale is required.";
+  const seen = new Set<string>();
+  for (const loc of locales) {
+    if (!isValidLocale(loc)) return `Invalid locale: "${loc}". Use a BCP-47 tag like "es", "pt-BR", "zh-Hans" or "es-419".`;
+    const canonical = Intl.getCanonicalLocales(loc)[0];
+    if (seen.has(canonical)) return `"${loc}" is listed twice.`;
+    seen.add(canonical);
+  }
+  return true;
+}
 
 function detectFramework(projectRoot: string): string {
   const pkgPath = resolve(projectRoot, "package.json");
@@ -66,23 +87,17 @@ async function promptOptions(framework: string) {
     message:
       "Which locales do you want to translate to? (comma-separated, e.g. es,fr,de)",
     default: "es",
-    validate: (value) => {
-      const locales = value
+    validate: validateLocaleInput,
+  });
+  const targetLocales = [
+    ...new Set(
+      localesInput
         .split(",")
         .map((l) => l.trim())
-        .filter(Boolean);
-      if (locales.length === 0) return "At least one locale is required.";
-      for (const loc of locales) {
-        if (!LOCALE_RE.test(loc))
-          return `Invalid locale: "${loc}". Use format like "es" or "en-US".`;
-      }
-      return true;
-    },
-  });
-  const targetLocales = localesInput
-    .split(",")
-    .map((l) => l.trim())
-    .filter(Boolean);
+        .filter(Boolean)
+        .map((l) => Intl.getCanonicalLocales(l)[0]),
+    ),
+  ];
 
   // 3. Provider
   const providerChoice = await select({
