@@ -146,7 +146,9 @@ describe("render positions — real copy is still extracted", () => {
 describe("review follow-ups (Opus review of the render-positions PR)", () => {
   it("#1 a template with static text owns its ${} strings (no overlapping sites)", () => {
     const out = extracted(`<p>{\`\${n} \${n === 1 ? "item" : "items"} selected\`}</p>`);
-    expect(out).toContain("{n} {expr1} selected");
+    // R13b / A3-12: the ternary is now part of the message (it used to be a
+    // `{expr1}` value carrying English "item"/"items" into every locale).
+    expect(out).toEqual(["{n, plural, =1 {# item selected} other {# items selected}}"]);
     expect(out).not.toContain("item");
     expect(out).not.toContain("items");
   });

@@ -1232,36 +1232,7 @@ function jsxRunOf(
     if (contentCount < 2) return null;
     const branchText = choiceTok.branches.some((b) => b.some((t) => t.kind === "text" && t.translatable));
     if (translatable === 0 && !branchText) return null;
-    if (choiceTok.choice.kind === "plural") {
-      // Evidence the selector is a COUNT: it's rendered — beside the ternary
-      // (`{count} {count === 1 ? …}`) or as `${n}` in a branch. Otherwise
-      // `rank === 1 ? "first" : "runner-up"` would be mistaken for a plural.
-      const sel = choiceTok.choice.selectorText;
-      const shown =
-        body.some((t) => t.kind === "interp" && source.slice(t.expr.start, t.expr.end) === sel) ||
-        choiceTok.branches.some((b) => b.some((t) => t.kind === "pound"));
-      if (!shown) return null;
-    }
-    // A value used inside ONE branch only runs when that branch is taken
-    // (`kind === "error" ? \`failed: ${state.error.message}\` : …`). Lifting it into
-    // the values object would evaluate it unconditionally — losing TS narrowing,
-    // or crashing on null. Only the selector, or a value also shown outside the
-    // choice, may appear in a branch.
-    const outside = new Set<string>();
-    const gather = (list: RunTok[]) => {
-      for (const t of list) {
-        if (t.kind === "interp") outside.add(source.slice(t.expr.start, t.expr.end));
-        else if (t.kind === "tag") gather(t.inner);
-      }
-    };
-    gather(body.filter((t) => t !== choiceTok));
-    for (const b of choiceTok.branches) {
-      for (const t of b) {
-        if (t.kind !== "interp") continue;
-        const text = source.slice(t.expr.start, t.expr.end);
-        if (text !== choiceTok.choice.selectorText && !outside.has(text)) return null;
-      }
-    }
+    if (!choiceJoinable(body, choiceTok, source)) return null;
   } else {
     if (translatable === 0) return null; // only placeholders / tags / punctuation
     // Plain text only: a lone text node is the JSXText path's; text joined by
@@ -1276,6 +1247,81 @@ function jsxRunOf(
   const end =
     lastChild.type === "JSXText" ? lastChild.end - jsxTextEdges(lastChild, source).trailing : lastChild.end;
 
+  const { message, interpolations, richTags } = renderRun(body, choiceTok, source, icu);
+
+  return {
+    regionStart: children[0].start,
+    regionEnd: children[children.length - 1].end,
+    role: tagCount > 0 ? "jsx-rich" : "jsx-compound",
+    message,
+    interpolations,
+    richTags,
+    start,
+    end,
+  };
+}
+
+type ChoiceTok = Extract<RunTok, { kind: "choice" }>;
+
+/** Is the value `sel` rendered in `list` — directly or inside inline markup
+ *  (`<strong>{count}</strong>`, audit A3-13)? */
+function shows(list: RunTok[], sel: string, source: string): boolean {
+  return list.some(
+    (t) =>
+      (t.kind === "interp" && source.slice(t.expr.start, t.expr.end) === sel) ||
+      (t.kind === "tag" && shows(t.inner, sel, source)),
+  );
+}
+
+/**
+ * May this choice join the sentence `body`? A plural needs evidence its selector
+ * is a COUNT, and no value may be used only inside one branch.
+ */
+function choiceJoinable(body: RunTok[], choiceTok: ChoiceTok, source: string): boolean {
+  if (choiceTok.choice.kind === "plural") {
+    // Evidence the selector is a COUNT: it's rendered — beside the ternary
+    // (`{count} {count === 1 ? …}`) or as `${n}` in a branch. Otherwise
+    // `rank === 1 ? "first" : "runner-up"` would be mistaken for a plural.
+    const sel = choiceTok.choice.selectorText;
+    const shown =
+      shows(body, sel, source) ||
+      choiceTok.branches.some((b) => b.some((t) => t.kind === "pound"));
+    if (!shown) return false;
+  }
+  // A value used inside ONE branch only runs when that branch is taken
+  // (`kind === "error" ? \`failed: ${state.error.message}\` : …`). Lifting it into
+  // the values object would evaluate it unconditionally — losing TS narrowing,
+  // or crashing on null. Only the selector, or a value also shown outside the
+  // choice, may appear in a branch.
+  const outside = new Set<string>();
+  const gather = (list: RunTok[]) => {
+    for (const t of list) {
+      if (t.kind === "interp") outside.add(source.slice(t.expr.start, t.expr.end));
+      else if (t.kind === "tag") gather(t.inner);
+    }
+  };
+  gather(body.filter((t) => t !== choiceTok));
+  for (const b of choiceTok.branches) {
+    for (const t of b) {
+      if (t.kind !== "interp") continue;
+      const text = source.slice(t.expr.start, t.expr.end);
+      if (text !== choiceTok.choice.selectorText && !outside.has(text)) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Render a sentence's tokens (text, values, inline tags, at most one choice) to
+ * one ICU message, naming every value and tag. Shared by JSX runs and template
+ * literals (audit A3-12).
+ */
+function renderRun(
+  body: RunTok[],
+  choiceTok: ChoiceTok | undefined,
+  source: string,
+  icu: boolean,
+): { message: string; interpolations: NonNullable<Candidate["interpolations"]>; richTags: RichTag[] } {
   // Name every value in document order (the choice selector first, so a sibling
   // `{count}` shares its name); identical expression text shares one name.
   const raws: RawInterp[] = [];
@@ -1366,17 +1412,7 @@ function jsxRunOf(
   } else {
     message = render(body, false);
   }
-
-  return {
-    regionStart: children[0].start,
-    regionEnd: children[children.length - 1].end,
-    role: tagCount > 0 ? "jsx-rich" : "jsx-compound",
-    message,
-    interpolations,
-    richTags,
-    start,
-    end,
-  };
+  return { message, interpolations, richTags };
 }
 
 interface PluralRun {
@@ -1921,6 +1957,29 @@ export function recordCandidates(
       // i18next isn't ICU: a literal `{curly}` would become an interpolation (R10 review).
       if (!icu && /[{}]/.test(staticText)) return;
       consumed.push([path.node.start, path.node.end]);
+
+      // A plural/select ternary inside the template (`${n} ${n === 1 ? "result" :
+      // "results"}`) belongs IN the message — passed as a value, its words stayed
+      // English in every locale (audit A3-12). Same rules as a JSX sentence.
+      if (plural && expressions.some((e: any) => e.type === "ConditionalExpression")) {
+        const toks: RunTok[] = [];
+        let ok = true;
+        quasis.forEach((q: any, i: number) => {
+          const text = q.value.cooked ?? q.value.raw;
+          toks.push({ kind: "text", text, content: text.trim().length > 0, translatable: isTranslatableString(text.trim()) });
+          const expr = expressions[i];
+          if (!expr) return;
+          const tok = exprTok({ expression: expr }, source, true);
+          if (!tok || tok.kind === "skip") ok = false;
+          else toks.push(tok);
+        });
+        const choiceToks = toks.filter((t): t is ChoiceTok => t.kind === "choice");
+        if (ok && choiceToks.length === 1 && choiceJoinable(toks, choiceToks[0], source)) {
+          const { message, interpolations } = renderRun(toks, choiceToks[0], source, icu);
+          record(path.node.start, path.node.end, "template", message, path, { interpolations, attribute });
+          return;
+        }
+      }
 
       // Disambiguate names the same way the compound path does, so two distinct
       // expressions sharing a leaf (e.g. `${a.id} / ${b.id}`) never collapse to
