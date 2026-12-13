@@ -18,6 +18,12 @@ const API_URL = "https://api.anthropic.com/v1/messages";
  * once to the cap the API reports (else 4096) and remembers it.
  */
 const MAX_OUTPUT_TOKENS = 16000;
+/**
+ * The default model thinks before it answers (adaptive, effort "high" — the
+ * model's own default, by founder decision), and the reply isn't streamed: a
+ * 50-string batch can take longer than the usual 2-minute request timeout.
+ */
+const REQUEST_TIMEOUT_MS = 300_000;
 const FALLBACK_OUTPUT_TOKENS = 4096;
 
 export class AnthropicProvider implements AIProvider {
@@ -67,11 +73,6 @@ export class AnthropicProvider implements AIProvider {
             max_tokens: this.maxTokens,
             system,
             messages: [{ role: "user", content: user }],
-            // Sonnet 4.5 ran without thinking when none was asked for; Sonnet 5.5
-            // runs adaptive thinking at "high" by default (billed as output,
-            // sharing max_tokens). "low" is the documented migration for such a
-            // route. Only for this model: older ones reject the field (400).
-            ...(this.model === DEFAULT_MODEL ? { output_config: { effort: "low" } } : {}),
           }),
         }),
       async (response) => {
@@ -82,6 +83,7 @@ export class AnthropicProvider implements AIProvider {
           usage?: { input_tokens: number; output_tokens: number };
         };
       },
+      { timeoutMs: REQUEST_TIMEOUT_MS },
     );
 
     let result: Awaited<ReturnType<typeof call>>;

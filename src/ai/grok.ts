@@ -7,7 +7,8 @@ import { buildPromptForRequest, explainUnavailableModel, parseReply, ResponseFor
 import { withRetry } from "../utils/retry.js";
 import { logger } from "../utils/logger.js";
 
-const DEFAULT_MODEL = "grok-2-latest";
+// grok-2 is retired; grok-4.3 by founder decision (2026-12-13): $1.25/$2.50 per 1M tokens.
+const DEFAULT_MODEL = "grok-4.3";
 const API_URL = "https://api.x.ai/v1/chat/completions";
 
 export class GrokProvider implements AIProvider {

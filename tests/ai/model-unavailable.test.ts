@@ -19,17 +19,42 @@ describe("defaults are models the provider still serves", () => {
     expect(JSON.parse((f.mock.calls[0] as any)[1].body).model).toBe("claude-sonnet-5-5");
   });
 
-  // Sonnet 4.5 ran without thinking when none was asked for; Sonnet 5.5 runs
-  // adaptive thinking at effort "high" by default (billed as output, sharing
-  // max_tokens). The documented migration for a no-thinking route: effort "low".
-  it("the default keeps the old cost profile: adaptive thinking at low effort", async () => {
+  // Founder decision 2026-12-13: the model's own default (adaptive thinking,
+  // effort "high") — better quality, more output tokens and time per batch.
+  it("the default uses the model's own thinking defaults (no effort / thinking fields)", async () => {
     const f = status(200, { content: [{ type: "text", text: '{"k1":"Hola"}' }], stop_reason: "end_turn" });
     vi.stubGlobal("fetch", f);
     await new AnthropicProvider("sk-test").translate(req);
     const body = JSON.parse((f.mock.calls[0] as any)[1].body);
-    expect(body.output_config).toEqual({ effort: "low" });
+    expect(body.output_config).toBeUndefined();
     expect(body.thinking).toBeUndefined();
     expect(body.temperature).toBeUndefined();
+  });
+
+  it("a batch that thinks for longer than 2 minutes isn't aborted (thinking + reply, non-streamed)", async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      let answer: ((r: Response) => void) | undefined;
+      vi.stubGlobal("fetch", vi.fn((_u: string, init: any) => {
+        signal = init.signal;
+        return new Promise<Response>((resolve) => { answer = resolve; });
+      }));
+      const pending = new AnthropicProvider("sk-test").translate(req);
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(signal?.aborted).toBe(false);
+      answer!(new Response(JSON.stringify({ content: [{ type: "text", text: '{"k1":"Hola"}' }], stop_reason: "end_turn" }), { status: 200 }));
+      expect((await pending).translations.get("k1")).toBe("Hola");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("Grok: grok-2 is retired → grok-4.3 (founder decision 2026-12-13)", async () => {
+    const f = status(200, { choices: [{ message: { content: '{"k1":"Hola"}' } }] });
+    vi.stubGlobal("fetch", f);
+    await new GrokProvider("x-test").translate(req);
+    expect(JSON.parse((f.mock.calls[0] as any)[1].body).model).toBe("grok-4.3");
   });
 
   it("a model the user chose gets no effort field (older models reject it with a 400)", async () => {
