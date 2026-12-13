@@ -30,15 +30,29 @@ function fromPackageJson(dir: string): PackageManager | null {
  * nearest level wins overall. Defaults to npm.
  */
 export function detectPackageManager(projectRoot: string): PackageManager {
-  let dir = resolve(projectRoot);
-  for (;;) {
+  for (const dir of searchDirs(projectRoot)) {
     const declared = fromPackageJson(dir);
     if (declared) return declared;
     for (const [file, pm] of LOCKFILES) {
       if (existsSync(resolve(dir, file))) return pm;
     }
+  }
+  return "npm";
+}
+
+/**
+ * The project dir and its ancestors up to (and including) the git root — a
+ * stray lockfile or `packageManager` above the repo (e.g. in ~) must not
+ * switch the package manager (R11 review). Outside git: the project dir only.
+ */
+function searchDirs(projectRoot: string): string[] {
+  const dirs: string[] = [];
+  let dir = resolve(projectRoot);
+  for (;;) {
+    dirs.push(dir);
+    if (existsSync(resolve(dir, ".git"))) return dirs;
     const parent = dirname(dir);
-    if (parent === dir) return "npm";
+    if (parent === dir) return [resolve(projectRoot)];
     dir = parent;
   }
 }

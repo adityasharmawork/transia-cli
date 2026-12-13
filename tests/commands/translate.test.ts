@@ -224,3 +224,37 @@ describe("R11 / C3-10 — locale drift", () => {
     expect(text).toMatch(/transia setup/);
   });
 });
+
+describe("R11 — a locale added AFTER apply is translated (applied strings are still live)", () => {
+  const addLocale = (l: string) => {
+    const cfg = JSON.parse(readFileSync(join(root, "transia.config.json"), "utf8"));
+    cfg.targetLocales = [...cfg.targetLocales, l];
+    writeFileSync(join(root, "transia.config.json"), JSON.stringify(cfg));
+  };
+
+  it("source rewritten to t() calls: the new locale still gets every string", async () => {
+    const { applyCommand } = await import("../../src/commands/apply");
+    await translateCommand(root, {});
+    await applyCommand(root, { typecheck: false });
+    expect(readFileSync(join(root, "src", "App.tsx"), "utf8")).toMatch(/t\("welcome_home_/);
+    addLocale("fr");
+    calls.length = 0;
+    await translateCommand(root, {});
+    expect(calls.map((c) => c.targetLocale)).toEqual(["fr"]);
+    expect(calls[0].strings.map((s) => s.original).sort()).toEqual(["Get started", "Plans for every team", "Welcome home"]);
+    const fr = JSON.parse(readFileSync(join(root, "locales", "fr.json"), "utf8"));
+    expect(Object.values(fr)).toContain("[fr] Welcome home");
+  });
+
+  it("…also on a fresh clone with no state file (originals come from the source catalog)", async () => {
+    const { applyCommand } = await import("../../src/commands/apply");
+    await translateCommand(root, {});
+    await applyCommand(root, { typecheck: false });
+    unlinkSync(join(root, ".transia-state.json"));
+    addLocale("fr");
+    calls.length = 0;
+    await translateCommand(root, {});
+    expect(calls.map((c) => c.targetLocale)).toEqual(["fr"]);
+    expect(calls[0].strings).toHaveLength(3);
+  });
+});

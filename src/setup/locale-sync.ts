@@ -3,14 +3,18 @@ import { parse } from "@babel/parser";
 /**
  * Keep the locale list in setup's generated files (`i18n/locales.*`,
  * `i18n/routing.*`, the language switcher) in step with transia.config.json.
- * Those files are written once and may be customised, so only the `locales`
- * ARRAY is rewritten — everything else is kept byte-for-byte (audit C3-10).
+ * Those files are written once and may be customised — or are the user's own
+ * (a brownfield next-intl app) — so sync only ever ADDS the config's missing
+ * locales to the `locales` array, keeping existing entries, order, quotes,
+ * comments and layout (audit C3-10, R11 review).
  */
 
 interface LocaleArray {
   start: number;
   end: number;
   values: string[];
+  elements: Array<{ start: number; end: number }>;
+  quote: string;
 }
 
 /**
@@ -35,7 +39,13 @@ export function findLocaleArray(source: string): LocaleArray | null {
     const arr = unwrap(value);
     if (arr?.type !== "ArrayExpression") return;
     if (!arr.elements.every((e: any) => e?.type === "StringLiteral")) return;
-    found.push({ start: arr.start, end: arr.end, values: arr.elements.map((e: any) => e.value) });
+    found.push({
+      start: arr.start,
+      end: arr.end,
+      values: arr.elements.map((e: any) => e.value),
+      elements: arr.elements.map((e: any) => ({ start: e.start, end: e.end })),
+      quote: arr.elements[0] ? source[arr.elements[0].start] : '"',
+    });
   };
   const walk = (node: any): void => {
     if (!node || typeof node !== "object") return;
@@ -60,18 +70,46 @@ export function findLocaleArray(source: string): LocaleArray | null {
 }
 
 /**
- * Rewrite the `locales` array to `locales` (in order). `changed: false` when it
- * already matches; null when the array can't be located unambiguously.
+ * Append the config locales missing from the `locales` array. `extra` lists
+ * locales the file has but the config doesn't (reported, never removed).
+ * `changed: false` when nothing is missing (whatever the order); null when the
+ * array can't be located unambiguously.
  */
 export function syncLocaleArray(
   source: string,
   locales: string[],
-): { output: string; changed: boolean } | null {
+): { output: string; changed: boolean; extra: string[] } | null {
   const arr = findLocaleArray(source);
   if (!arr) return null;
-  if (arr.values.length === locales.length && arr.values.every((v, i) => v === locales[i])) {
-    return { output: source, changed: false };
+  const missing = locales.filter((l) => !arr.values.includes(l));
+  const extra = arr.values.filter((v) => !locales.includes(v));
+  if (missing.length === 0) return { output: source, changed: false, extra };
+
+  const lit = (l: string) => (arr.quote === "'" ? `'${l.replace(/'/g, "\\'")}'` : JSON.stringify(l));
+  const insertAt = (pos: number, text: string) => source.slice(0, pos) + text + source.slice(pos);
+
+  if (arr.elements.length === 0) {
+    return { output: insertAt(arr.start + 1, missing.map(lit).join(", ")), changed: true, extra };
   }
-  const list = `[${locales.map((l) => JSON.stringify(l)).join(", ")}]`;
-  return { output: source.slice(0, arr.start) + list + source.slice(arr.end), changed: true };
+  const last = arr.elements[arr.elements.length - 1];
+  const lineEnd = source.indexOf("\n", last.end);
+  const closeBracket = arr.end - 1;
+  // Multi-line array (one element per line, `]` on its own line): add new lines
+  // with the same indentation, after the last element's line (keeping its comment).
+  if (lineEnd !== -1 && lineEnd < closeBracket) {
+    const lineStart = source.lastIndexOf("\n", last.start) + 1;
+    const indent = /^[ \t]*/.exec(source.slice(lineStart))![0];
+    const trailingComma = /^[ \t]*,/.test(source.slice(last.end, lineEnd));
+    let out = source;
+    let at = lineEnd;
+    if (!trailingComma) {
+      out = out.slice(0, last.end) + "," + out.slice(last.end);
+      at += 1;
+    }
+    const lines = missing.map((l, i) => indent + lit(l) + (trailingComma || i < missing.length - 1 ? "," : ""));
+    out = out.slice(0, at) + "\n" + lines.join("\n") + out.slice(at);
+    return { output: out, changed: true, extra };
+  }
+  // Single line: append after the last element.
+  return { output: insertAt(last.end, ", " + missing.map(lit).join(", ")), changed: true, extra };
 }

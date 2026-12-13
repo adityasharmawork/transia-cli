@@ -1,5 +1,6 @@
 /** Package managers ship as `.cmd` shims on Windows. */
-const WINDOWS_SHIMS = new Set(["npm", "pnpm", "yarn", "npx"]);
+// bun too: installed through npm it is a `bun.cmd` shim (R11 review).
+const WINDOWS_SHIMS = new Set(["npm", "pnpm", "yarn", "npx", "bun"]);
 
 /**
  * Does spawning `cmd` need `shell: true`? On Windows, `npm`/`pnpm`/`yarn` are

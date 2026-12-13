@@ -16,6 +16,7 @@ import {
 } from "../state/manager.js";
 import { extractStringsFromSource } from "../parser/extractor.js";
 import { scanReferencedKeys } from "../parser/referenced-keys.js";
+import { generateKey, hashString, isGeneratedKeyFor } from "../utils/crypto.js";
 import { createProvider } from "../ai/provider.js";
 import type { AIProvider } from "../ai/provider.js";
 import { translateLocale, type EngineEntry, type LocaleOutcome } from "../translate/engine.js";
@@ -160,6 +161,41 @@ export async function translateCommand(
           : ""),
     );
 
+    // Strings already APPLIED (the source now calls t("key")) are still live: a
+    // locale added after apply must get them too. Extraction can't see them, so
+    // recover each referenced Transia key's original from state or the source
+    // catalog — only when the key is provably generateKey(original) (R11).
+    const referencedAll = await scanReferencedKeys(projectRoot);
+    if (referencedAll.size > 0) {
+      const known = new Map<string, { original: string; context: string | null; source: string }>();
+      try {
+        for (const [hash, e] of Object.entries(loadState(projectRoot).strings)) {
+          known.set(generateKey(e.original, hash), { original: e.original, context: e.context ?? null, source: e.sources[0] ?? "(applied)" });
+        }
+      } catch {
+        // No/unreadable state (fresh clone): the source catalog below covers it.
+      }
+      try {
+        const sourceCatalog =
+          readCatalogs(resolve(projectRoot, config.output.path), config.output.format, [config.sourceLocale]).get(config.sourceLocale) ?? {};
+        for (const [key, value] of Object.entries(sourceCatalog)) {
+          if (!known.has(key) && isGeneratedKeyFor(key, value)) known.set(key, { original: value, context: null, source: `(applied) ${key}` });
+        }
+      } catch {
+        // An unreadable catalog is reported where it's written.
+      }
+      let applied = 0;
+      for (const key of referencedAll) {
+        const o = known.get(key);
+        if (!o) continue;
+        const hash = hashString(o.original);
+        if (generateKey(o.original, hash) !== key || allExtracted.has(hash)) continue;
+        allExtracted.set(hash, o);
+        applied++;
+      }
+      if (applied > 0) logger.info(`Including ${applied} string(s) already applied in source (t("…") calls).`);
+    }
+
     if (allExtracted.size === 0) {
       logger.info("No translatable strings found in source files.");
       return;
@@ -205,7 +241,7 @@ export async function translateCommand(
     // Keys still referenced ANYWHERE in the project's code (applied t("key")
     // calls, key arrays, custom hooks in .ts files outside include, …): not
     // extracted, but live — --prune must keep them (R2a re-review).
-    const referencedKeys = prune ? await scanReferencedKeys(projectRoot) : new Set<string>();
+    const referencedKeys = prune ? referencedAll : new Set<string>();
     // Drop removed strings from state only AFTER the catalogs were written, so
     // an aborted run can't persist a pruned state without the matching catalogs.
     const pruneStateAndSave = (): void => {

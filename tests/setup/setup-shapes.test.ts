@@ -185,12 +185,14 @@ describe("C3-10 — locales added after setup are wired in (customisations kept)
 describe("C3-11 — package manager in monorepos", () => {
   it("walks up to the workspace root's lockfile", () => {
     const root = mk("mono");
+    write(root, ".git/HEAD", "ref: refs/heads/main\n");
     write(root, "pnpm-lock.yaml", "lockfileVersion: 9\n");
     write(root, "apps/web/package.json", "{}");
     expect(detectPackageManager(join(root, "apps", "web"))).toBe("pnpm");
   });
   it("honours package.json packageManager (nearest first)", () => {
     const root = mk("pm");
+    write(root, ".git/HEAD", "ref: refs/heads/main\n");
     write(root, "package.json", JSON.stringify({ packageManager: "yarn@4.1.0" }));
     write(root, "apps/web/package.json", "{}");
     expect(detectPackageManager(join(root, "apps", "web"))).toBe("yarn");
@@ -226,5 +228,73 @@ describe("R11 — every configured locale has a catalog after setup (prefix mode
     const root = jsNextApp();
     await setupCommand(root, {});
     expect(existsSync(join(root, "locales", "es.json"))).toBe(true);
+  });
+});
+
+describe("R11 review — locale sync only ever ADDS (brownfield apps keep their locales)", () => {
+  it("#1 an existing routing.ts keeps its own locales, order and formatting; missing ones are appended; a backup is kept", () => {
+    const root = jsNextApp({ routing: "prefix" });
+    write(root, "tsconfig.json", "{}");
+    write(root, "i18n/routing.ts", `import { defineRouting } from "next-intl/routing";\n\nexport const routing = defineRouting({\n  locales: [\n    'en',\n    'de', // German (beta)\n  ],\n  defaultLocale: 'en',\n});\n`);
+    const r = setupNextIntlPrefix(root, config({ routing: "prefix" }) as unknown as TransiaConfig, "npm", { seo: true });
+    const after = readFileSync(join(root, "i18n", "routing.ts"), "utf8");
+    expect(after).toContain("'de', // German (beta)");
+    expect(after).toMatch(/'de', \/\/ German \(beta\)\n\s*'es',?\n\s*\]/);
+    expect(existsSync(join(root, ".transia-backup"))).toBe(true);
+    expect(r.skipped.join("\n")).toMatch(/\bde\b/); // extra locale reported, not removed
+  });
+
+  it("#4 the same set in a different order is left alone", async () => {
+    const root = jsNextApp();
+    write(root, "tsconfig.json", "{}");
+    write(root, "i18n/locales.ts", `export const locales: string[] = ["es", "en"];\nexport const defaultLocale = "en";\n`);
+    await setupCommand(root, {});
+    expect(readFileSync(join(root, "i18n", "locales.ts"), "utf8")).toContain(`["es", "en"]`);
+  });
+
+  it("#2 a mode switch syncs whichever locale files exist (no warning that never clears)", () => {
+    const root = jsNextApp({ routing: "prefix", targetLocales: ["es", "fr"] });
+    write(root, "tsconfig.json", "{}");
+    write(root, "i18n/locales.ts", `export const locales: string[] = ["en", "es"];\nexport const defaultLocale = "en";\n`);
+    setupNextIntlPrefix(root, config({ routing: "prefix", targetLocales: ["es", "fr"] }) as unknown as TransiaConfig, "npm", { seo: true });
+    expect(readFileSync(join(root, "i18n", "locales.ts"), "utf8")).toMatch(/"fr"/);
+  });
+
+  it("#3 a routing file that imports its locales isn't reported as unfixable", () => {
+    const root = jsNextApp({ routing: "prefix" });
+    write(root, "tsconfig.json", "{}");
+    write(root, "i18n/locales.ts", `export const locales: string[] = ["en"];\nexport const defaultLocale = "en";\n`);
+    write(root, "i18n/routing.ts", `import { defineRouting } from "next-intl/routing";\nimport { locales, defaultLocale } from "./locales";\nexport const routing = defineRouting({ locales, defaultLocale });\n`);
+    const r = setupNextIntlPrefix(root, config({ routing: "prefix" }) as unknown as TransiaConfig, "npm", { seo: true });
+    expect(r.skipped.join("\n")).not.toMatch(/couldn't find its locales list/);
+    expect(readFileSync(join(root, "i18n", "locales.ts"), "utf8")).toMatch(/"es"/);
+  });
+});
+
+describe("R11 review — minors", () => {
+  it("#5 an i18next config that loads catalogs dynamically isn't told to add static imports", async () => {
+    const root = mk("dyn");
+    write(root, "package.json", JSON.stringify({ dependencies: { react: "19.0.0", i18next: "24", "react-i18next": "15", "i18next-browser-languagedetector": "8" } }));
+    write(root, "transia.config.json", JSON.stringify(config({ output: { format: "i18next", path: "locales" } })));
+    write(root, "i18n.js", "import i18n from 'i18next';\nimport resourcesToBackend from 'i18next-resources-to-backend';\ni18n.use(resourcesToBackend((l) => import(`./locales/${l}/translation.json`)));\n");
+    await setupCommand(root, {});
+    expect(out.join("\n")).not.toMatch(/doesn't load/);
+  });
+
+  it("#7 the package-manager walk-up stops at the git root (a stray lockfile above it is ignored)", () => {
+    const outer = mk("outer");
+    write(outer, "yarn.lock", "");
+    write(outer, "repo/.git/HEAD", "ref: refs/heads/main\n");
+    write(outer, "repo/apps/web/package.json", "{}");
+    expect(detectPackageManager(join(outer, "repo", "apps", "web"))).toBe("npm");
+  });
+
+  it("#9 a JavaScript CRA entry (src/index.js) gets the i18n import", async () => {
+    const root = mk("cra");
+    write(root, "package.json", JSON.stringify({ dependencies: { react: "19.0.0", i18next: "24", "react-i18next": "15", "i18next-browser-languagedetector": "8" } }));
+    write(root, "transia.config.json", JSON.stringify(config({ output: { format: "i18next", path: "locales" } })));
+    write(root, "src/index.js", `import React from "react";\n`);
+    await setupCommand(root, {});
+    expect(readFileSync(join(root, "src", "index.js"), "utf8")).toMatch(/import "\.\/i18n";/);
   });
 });

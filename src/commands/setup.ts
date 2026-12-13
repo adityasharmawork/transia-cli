@@ -16,6 +16,7 @@ import { execFileSync } from "node:child_process";
 import { spawnCommand } from "../utils/spawn.js";
 import { detectPackageManager, installArgs, type PackageManager } from "../utils/package-manager.js";
 import { syncLocaleArray } from "../setup/locale-sync.js";
+import { isTypeScriptProject } from "../utils/project.js";
 import ora from "ora";
 import chalk from "chalk";
 import { parse as parseModule } from "@babel/parser";
@@ -69,32 +70,6 @@ function detectFramework(projectRoot: string): "nextjs" | "react" {
   return "react";
 }
 
-/**
- * Is this a TypeScript project? Generated files must match: a `.ts` file in a
- * JavaScript Next app makes `next build` demand a TypeScript install (audit
- * C3-4). TypeScript = a tsconfig.json, or any TS signal (Next writes the
- * tsconfig itself on first run): next.config.ts, a .tsx root layout or entry.
- */
-function isTypeScriptProject(projectRoot: string): boolean {
-  return [
-    "tsconfig.json",
-    "next.config.ts",
-    "next.config.mts",
-    "app/layout.tsx",
-    "src/app/layout.tsx",
-    "src/main.tsx",
-    "src/index.tsx",
-  ].some((f) => existsSync(resolve(projectRoot, f))) ||
-    // …or any .ts/.tsx file at the top of the app / src directories.
-    ["app", "src/app", "src"].some((d) => {
-      try {
-        return readdirSync(resolve(projectRoot, d)).some((n) => /\.(ts|tsx)$/.test(n) && !n.endsWith(".d.ts"));
-      } catch {
-        return false;
-      }
-    });
-}
-
 /** An existing `<base>` module in any flavour, else the default path for this project's language. */
 function moduleFile(dir: string, base: string, ts: boolean): string {
   for (const ext of ["ts", "tsx", "js", "jsx", "mjs"]) {
@@ -110,26 +85,62 @@ function relPosix(from: string, to: string): string {
 }
 
 /**
- * Bring an existing generated module's `locales` array in line with the config
- * (in place, keeping the user's edits) — locales added after setup used to stay
- * unwired (audit C3-10). Reports what it did.
+ * Add the config's missing locales to an existing module's `locales` array, in
+ * place — locales added after setup used to stay unwired (audit C3-10). Only
+ * ever ADDS: a brownfield app's own locales are kept and reported, never removed
+ * (R11 review). Written with a backup + re-parse.
  */
 function syncLocales(
+  projectRoot: string,
   path: string,
   locales: string[],
-  label: string,
   created: string[],
   skipped: string[],
 ): void {
+  const label = relPosix(projectRoot, path);
   const source = readFileSync(path, "utf-8");
   const r = syncLocaleArray(source, locales);
   if (!r) {
-    skipped.push(`${label} — couldn't find its locales list; make sure it lists ${locales.join(", ")}.`);
+    // `defineRouting({ locales })` with locales imported from ./locales: that
+    // module is synced instead.
+    if (!/from\s+["']\.\/locales["']/.test(source)) {
+      skipped.push(`${label} — couldn't find its locales list; make sure it lists ${locales.join(", ")}.`);
+    }
     return;
   }
   if (r.changed) {
-    writeFileSync(path, r.output, "utf-8");
-    created.push(`${label} (locales updated: ${locales.join(", ")})`);
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const outcome = safeWriteFile(path, r.output, {
+      backupPath: resolve(projectRoot, ".transia-backup", "locales", stamp, label),
+    });
+    if (outcome === "written") created.push(`${label} (added: ${locales.filter((l) => !findInArray(source, l)).join(", ")})`);
+    else skipped.push(`${label} — couldn't add the new locales safely; add ${locales.join(", ")} by hand.`);
+  }
+  if (r.extra.length > 0) {
+    skipped.push(
+      `${label} also lists ${r.extra.join(", ")}, which transia.config.json doesn't — kept as is (translate won't produce ${r.extra.length === 1 ? "it" : "them"}).`,
+    );
+  }
+}
+
+/** Is `locale` already one of the file's `locales` entries? */
+function findInArray(source: string, locale: string): boolean {
+  return syncLocaleArray(source, [locale])?.changed === false;
+}
+
+/** Sync every existing i18n/locales.* and i18n/routing.* (a mode switch may leave both). */
+function syncExistingLocaleModules(
+  projectRoot: string,
+  i18nDir: string,
+  locales: string[],
+  created: string[],
+  skipped: string[],
+): void {
+  for (const base of ["locales", "routing"]) {
+    for (const ext of ["ts", "tsx", "js", "jsx", "mjs"]) {
+      const p = resolve(i18nDir, `${base}.${ext}`);
+      if (existsSync(p)) syncLocales(projectRoot, p, locales, created, skipped);
+    }
   }
 }
 
@@ -234,13 +245,11 @@ function setupNextIntl(
     if (outcome === "written") created.push(`${requestRel} (migrated prefix → cookie mode)`);
   }
   const localesPath = moduleFile(i18nDir, "locales", ts);
-  const localesRel = relPosix(projectRoot, localesPath);
   if (!existsSync(localesPath)) {
     writeFileSync(localesPath, localesModule(config.sourceLocale, allLocales, ts), "utf-8");
-    created.push(localesRel);
-  } else {
-    syncLocales(localesPath, allLocales, localesRel, created, skipped);
+    created.push(relPosix(projectRoot, localesPath));
   }
+  syncExistingLocaleModules(projectRoot, i18nDir, allLocales, created, skipped);
 
   // 2b. Remove a stale next-intl prefix middleware (it 404s in cookie mode).
   // Next 16 renamed middleware to proxy (and setup --seo writes proxy.ts), so a
@@ -772,11 +781,10 @@ export function setupNextIntlPrefix(
   // 2. i18n modules at <root>/i18n.
   const i18nDir = resolve(projectRoot, "i18n");
   const routingPath = moduleFile(i18nDir, "routing", ts);
-  if (existsSync(routingPath)) {
-    syncLocales(routingPath, allLocales, relPosix(projectRoot, routingPath), created, skipped);
-  } else {
+  if (!existsSync(routingPath)) {
     writeNew(routingPath, routingModule(config.sourceLocale, allLocales, "as-needed"), relPosix(projectRoot, routingPath));
   }
+  syncExistingLocaleModules(projectRoot, i18nDir, allLocales, created, skipped);
   const navigationPath = moduleFile(i18nDir, "navigation", ts);
   writeNew(navigationPath, navigationModule(), relPosix(projectRoot, navigationPath));
   const requestPath = moduleFile(i18nDir, "request", ts);
@@ -1020,7 +1028,10 @@ function setupI18next(
     created.push(i18nRel);
   } else {
     const existing = readFileSync(i18nConfigPath, "utf-8");
-    const unwired = allLocales.filter((l) => !existing.includes(`/${l}/translation.json`));
+    // Only a config that imports catalogs statically can be "missing" one; a
+    // backend / dynamic import loads any locale (R11 review).
+    const staticImports = /from\s+["'][^"']*\/translation\.json["']/.test(existing);
+    const unwired = staticImports ? allLocales.filter((l) => !existing.includes(`/${l}/translation.json`)) : [];
     if (unwired.length > 0) {
       skipped.push(`${i18nRel} doesn't load ${unwired.join(", ")} — import their translation.json and add them to \`resources\`.`);
     }
@@ -1102,6 +1113,8 @@ function findReactEntry(projectRoot: string): string | null {
     "src/index.jsx",
     "src/main.ts",
     "src/index.ts",
+    "src/main.js", // Create React App / Vite with JavaScript
+    "src/index.js",
   ];
   for (const name of candidates) {
     const full = resolve(projectRoot, name);

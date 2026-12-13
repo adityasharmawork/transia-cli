@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process";
 import { spawnCommand } from "../utils/spawn.js";
 import { detectPackageManager, installArgs, type PackageManager } from "../utils/package-manager.js";
 import { syncLocaleArray } from "../setup/locale-sync.js";
+import { isTypeScriptProject } from "../utils/project.js";
 import ora from "ora";
 import chalk from "chalk";
 import { loadConfig } from "../state/manager.js";
@@ -419,7 +420,7 @@ export async function widgetCommand(
   // A JavaScript project (no tsconfig) gets .jsx — a .tsx file there would make
   // Next try to set up TypeScript. An existing component (either extension) is
   // reused, so a re-run never writes a second copy next to the first.
-  const typescript = existsSync(resolve(projectRoot, "tsconfig.json"));
+  const typescript = isTypeScriptProject(projectRoot); // same rule as setup
   const existingWidget = [".tsx", ".jsx"]
     .map((e) => resolve(componentsDir, `TransiaLanguageSwitcher${e}`))
     .find((f) => existsSync(f));
