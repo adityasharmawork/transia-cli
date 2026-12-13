@@ -9,16 +9,40 @@ export function categoriesOf(locale: string): string[] {
   }
 }
 
-/** Whole numbers 0–1000 in the locale's `one` category (en: [1]; fr: [0, 1]; ru: [1, 21, 31, …]). */
-export function oneMembers(locale: string): number[] {
+/** Whole numbers 0–1000 in one of the locale's categories (lv zero: [0, 10, 11, …]). */
+export function membersOf(locale: string, category: string): number[] {
   try {
     const pr = new Intl.PluralRules(locale);
     const out: number[] = [];
-    for (let n = 0; n <= 1000; n++) if (pr.select(n) === "one") out.push(n);
+    for (let n = 0; n <= 1000; n++) if (pr.select(n) === category) out.push(n);
     return out;
   } catch {
-    return [1];
+    return category === "one" ? [1] : [];
   }
+}
+
+/** Whole numbers 0–1000 in the locale's `one` category (en: [1]; fr: [0, 1]; ru: [1, 21, 31, …]). */
+export function oneMembers(locale: string): number[] {
+  return membersOf(locale, "one");
+}
+
+/**
+ * Can an i18next catalog in `locale` hold an EXACT `=0` / `=1` text? i18next
+ * matches categories, plus a special `_zero` for 0. `=0` is exact unless the
+ * locale's CLDR `zero` covers more than 0 (lv: 10–20). `=1` is exact where `one`
+ * is {1}, or {0, 1} with 0 routed to `_zero` (fr, pt); where `one` also means
+ * 21, 31 … (ru, lv) only a text showing the count fits; with no `one` (ja) never.
+ */
+export function exactStorable(locale: string, selector: "=0" | "=1"): "yes" | "with-count" | "no" {
+  if (selector === "=0") {
+    if (!categoriesOf(locale).includes("zero")) return "yes";
+    const z = membersOf(locale, "zero");
+    return z.length === 1 && z[0] === 0 ? "yes" : "no";
+  }
+  const one = oneMembers(locale);
+  if (one.length === 0) return "no";
+  if (one.every((n) => n <= 1) && one.includes(1)) return "yes";
+  return "with-count";
 }
 
 /** True if the locale's `one` category means exactly 1 among whole numbers 0–1000. */
