@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve, basename } from "node:path";
 import chalk from "chalk";
 import ora from "ora";
-import { select, input, checkbox } from "@inquirer/prompts";
+import { select, input, checkbox, confirm } from "@inquirer/prompts";
 import { saveConfig, loadConfig } from "../state/manager.js";
 import { createDefaultConfig } from "../state/schema.js";
 import { registerProject, protectGitignore } from "../setup/register.js";
@@ -99,7 +99,27 @@ async function promptOptions(framework: string) {
     ),
   ];
 
-  // 3. Provider
+  // 3. Next.js + next-intl: per-language URLs for SEO? (prefix mode was only
+  // discoverable through `setup --seo` — roadmap SEO item.)
+  let routing: "cookie" | "prefix" = "cookie";
+  let siteUrl: string | undefined;
+  if (framework === "Next.js" && outputFormat === "next-intl") {
+    const seo = await confirm({
+      message:
+        "Is this a public site where search traffic matters? Each language then gets its own URL (/es/pricing) — recommended for marketing sites; apps behind a login don't need it.",
+      default: false,
+    });
+    if (seo) {
+      routing = "prefix";
+      const url = await input({
+        message: "Site URL, for hreflang links and the sitemap (e.g. https://example.com) — leave empty to skip:",
+        validate: (v) => v.trim() === "" || siteOrigin(v) !== null || "Enter an absolute http(s) URL like https://example.com",
+      });
+      siteUrl = siteOrigin(url) ?? undefined;
+    }
+  }
+
+  // 4. Provider
   const providerChoice = await select({
     message: "How would you like to handle AI translations?",
     choices: [
@@ -122,7 +142,7 @@ async function promptOptions(framework: string) {
     ],
   });
 
-  // 4. Custom priority if selected
+  // 5. Custom priority if selected
   let providerPriority: string[] | undefined;
   let providerName = providerChoice;
 
@@ -144,7 +164,17 @@ async function promptOptions(framework: string) {
     providerName = "auto";
   }
 
-  return { outputFormat, targetLocales, provider: providerName, providerPriority };
+  return { outputFormat, targetLocales, provider: providerName, providerPriority, routing, siteUrl };
+}
+
+/** The origin of an absolute http(s) URL ("https://example.com/x/" → "https://example.com"), else null. */
+function siteOrigin(value: string): string | null {
+  try {
+    const u = new URL(value.trim());
+    return u.protocol === "http:" || u.protocol === "https:" ? u.origin : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function initCommand(
@@ -183,6 +213,8 @@ export async function initCommand(
     targetLocales: string[];
     provider: string;
     providerPriority?: string[];
+    routing?: "cookie" | "prefix";
+    siteUrl?: string;
   };
 
   if (isInteractive) {
@@ -202,6 +234,8 @@ export async function initCommand(
     targetLocales: userChoices.targetLocales,
     outputFormat: userChoices.outputFormat,
   });
+  if (userChoices.routing) config.routing = userChoices.routing;
+  if (userChoices.siteUrl) config.siteUrl = userChoices.siteUrl;
   saveConfig(projectRoot, config);
 
   // Register project on backend dashboard
@@ -244,6 +278,11 @@ export async function initCommand(
   console.log(
     `  ${chalk.dim("Format:")}    ${userChoices.outputFormat}`,
   );
+  if (config.routing === "prefix") {
+    console.log(
+      `  ${chalk.dim("Routing:")}   per-language URLs (/es/…)${config.siteUrl ? ` · ${config.siteUrl}` : ""} — \`transia setup\` scaffolds it`,
+    );
+  }
   console.log("");
 
   if (userChoices.provider !== "managed") {

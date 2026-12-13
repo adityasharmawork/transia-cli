@@ -238,8 +238,8 @@ export async function smartCommand(
         if (error instanceof TransiaError && error.details?.status === 409) {
           console.log(
             chalk.yellow(
-              `  Your Transia dashboard already has a project named "${name}". Put its projectId in transia.config.json ` +
-                "(and its API key in .env.local as TRANSIA_PROJECT_API_KEY), or run `transia init` to register under another name.",
+              `  Your Transia dashboard already has a project named "${name}". If it's this project, put its projectId in ` +
+                "transia.config.json (and its API key in .env.local as TRANSIA_PROJECT_API_KEY); otherwise rename that project in the dashboard and run `transia` again.",
             ),
           );
         } else {
