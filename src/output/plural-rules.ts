@@ -9,8 +9,19 @@ export function categoriesOf(locale: string): string[] {
   }
 }
 
-/** Whole numbers 0–1000 in one of the locale's categories (lv zero: [0, 10, 11, …]). */
+const membersCache = new Map<string, number[]>();
+
+/** Whole numbers 0–1000 in one of the locale's categories (lv zero: [0, 10, 11, …]). Cached per locale. */
 export function membersOf(locale: string, category: string): number[] {
+  const key = `${locale}\u0000${category}`;
+  const hit = membersCache.get(key);
+  if (hit) return hit;
+  const got = computeMembers(locale, category);
+  membersCache.set(key, got);
+  return got;
+}
+
+function computeMembers(locale: string, category: string): number[] {
   try {
     const pr = new Intl.PluralRules(locale);
     const out: number[] = [];
@@ -83,4 +94,20 @@ export function splitPlural(message: string): { arg: string; arms: Map<string, s
   // The plural must be the whole message (nothing after its closing brace).
   if (i !== message.length - 1) return null;
   return { arg: head[1], arms };
+}
+
+/**
+ * The categories some whole number 0–1000 actually reaches, plus `other` (ICU
+ * requires it). Drops only `many` in practice: es/fr/pt/it/ca/br… use it for
+ * exact multiples of 1,000,000, cs/sk/lt for decimals — demanding it warned on
+ * every plural (audit cycle 4).
+ */
+export function reachableCategories(locale: string): string[] {
+  return categoriesOf(locale).filter((c) => c === "other" || membersOf(locale, c).length > 0);
+}
+
+/** Does an exact `=N` form cover category `c` in this locale (it means exactly N)? */
+export function exactCovers(locale: string, c: string, exactValues: Set<number>): boolean {
+  const m = membersOf(locale, c);
+  return m.length === 1 && exactValues.has(m[0]);
 }

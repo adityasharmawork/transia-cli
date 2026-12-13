@@ -301,3 +301,15 @@ describe("status with files that don't parse (R13b review)", () => {
     expect(text).toMatch(/couldn't be parsed/);
   });
 });
+
+describe("C4-3: smart mode in SEO prefix mode with routes not yet moved", () => {
+  it("doesn't claim 'fully set up' — it names the move as the last step", async () => {
+    fixture();
+    const cfg = JSON.parse(readFileSync(join(project, "transia.config.json"), "utf-8"));
+    writeFileSync(join(project, "transia.config.json"), JSON.stringify({ ...cfg, routing: "prefix" }));
+    await smartCommand(project, { yes: true });
+    const text = out.join("\n");
+    expect(text).not.toMatch(/fully set up/);
+    expect(text).toMatch(/setup --seo --move/);
+  });
+});

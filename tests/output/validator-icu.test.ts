@@ -43,10 +43,15 @@ describe("next-intl: ICU syntax and arguments", () => {
 
 describe("E2-7: plural categories — warn, never drop the string", () => {
   const original = "{count, plural, =1 {1 file} other {# files}}";
-  it("accepts a Spanish plural without `many` (warning only)", () => {
+  it("accepts a Spanish plural without `many` — and no longer warns (es many is only 1,000,000+; cycle 4)", () => {
     const r = v(original, "{count, plural, =1 {1 archivo} one {# archivo} other {# archivos}}", "es");
     expect(r.valid).toBe(true);
-    expect(r.warnings.join(" ")).toMatch(/many/);
+    expect(r.warnings.join(" ")).not.toMatch(/many/);
+  });
+  it("accepts a Russian plural missing `few` (warning only)", () => {
+    const r = v(original, "{count, plural, =1 {1 файл} one {# файл} many {# файлов} other {# файла}}", "ru");
+    expect(r.valid).toBe(true);
+    expect(r.warnings.join(" ")).toMatch(/few/);
   });
   it("accepts a German plural using only =1/other (warning only)", () => {
     const r = v(original, "{count, plural, =1 {1 Datei} other {# Dateien}}", "de");
@@ -120,7 +125,8 @@ describe("R8 — quiet validation (catalog seeding)", () => {
   it("quiet mode returns warnings without printing them", async () => {
     const { vi } = await import("vitest");
     const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-    const r = validateTranslation("catalog", "{count, plural, =1 {1 file} other {# files}}", "{count, plural, =1 {1 archivo} other {# archivos}}", "es", "next-intl", { quiet: true });
+    // ru with no few/many form: a real warning
+    const r = validateTranslation("catalog", "{count, plural, =1 {1 file} other {# files}}", "{count, plural, =1 {1 файл} other {# файла}}", "ru", "next-intl", { quiet: true });
     expect(r.warnings.length).toBeGreaterThan(0);
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();

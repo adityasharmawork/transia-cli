@@ -1,6 +1,6 @@
 import { parse, TYPE, type MessageFormatElement } from "@formatjs/icu-messageformat-parser";
 import { logger } from "../utils/logger.js";
-import { oneIsExactlyOne, oneMembers, splitPlural } from "./plural-rules.js";
+import { exactCovers, oneMembers, reachableCategories, splitPlural } from "./plural-rules.js";
 import { toI18nextPluralEntries } from "./i18next-plural.js";
 
 export interface ValidationResult {
@@ -104,8 +104,11 @@ export function validateTranslation(
         for (const [name, cats] of t.plurals) {
           // `=1` covers `one` in locales where `one` means exactly 1 (de, es,
           // en…) — not in fr, where `one` also covers 0 (R4 review).
-          const covered = (c: string) => cats.has(c) || (c === "one" && cats.has("=1") && oneIsExactlyOne(targetLocale));
-          const missing = requiredCategories(targetLocale).filter((c) => !covered(c));
+          // An exact `=N` form covers a category that means exactly N (en/de/es
+          // `one` = 1, ar `zero` = 0) — not fr's one (0 and 1) or lv's zero.
+          const exact = new Set([...cats].filter((k) => /^=\d+$/.test(k)).map((k) => Number(k.slice(1))));
+          const covered = (c: string) => cats.has(c) || exactCovers(targetLocale, c, exact);
+          const missing = reachableCategories(targetLocale).filter((c) => !covered(c));
           if (missing.length > 0) {
             warnings.push(
               `"${key}": plural {${name}} has no ${targetLocale} "${missing.join('", "')}" form (falls back to "other")`,
@@ -153,16 +156,12 @@ export function validateTranslation(
           // ONE whole-message plural on {count} with an `other` form (R14 review).
           errors.push(`"${key}": plural translation can't be stored as i18next plural forms (it must be one {count, plural, …} message with an "other" form)`);
         } else {
-          let required: readonly string[] = [];
-          try {
-            required = new Intl.PluralRules(targetLocale).resolvedOptions().pluralCategories;
-          } catch {
-            required = []; // unknown locale → skip the category check rather than throw
-          }
-          // `=1` covers `one` where one means exactly 1 (es, de, pl) — the same
-          // rule as the ICU path; not in fr/ru, where one is more than 1 (R14).
-          const exactOne = /(^|[\s,])=1\s*\{/.test(translated) && oneIsExactlyOne(targetLocale);
-          const missingCats = required.filter((c) => !translatedCats.has(c) && !(c === "one" && exactOne));
+          // Only forms some realistic count reaches; an exact `=N` covers a
+          // category meaning exactly N — the same rules as the ICU path.
+          const exact = new Set([...translated.matchAll(/(?:^|[\s,])=(\d+)\s*\{/g)].map((m) => Number(m[1])));
+          const missingCats = reachableCategories(targetLocale).filter(
+            (c) => !translatedCats.has(c) && !exactCovers(targetLocale, c, exact),
+          );
           if (missingCats.length > 0) {
             warnings.push(
               `"${key}": plural translation missing ${targetLocale} categor${
@@ -407,11 +406,4 @@ function shapeOf(
   return shape;
 }
 
-function requiredCategories(locale: string): readonly string[] {
-  try {
-    return new Intl.PluralRules(locale).resolvedOptions().pluralCategories;
-  } catch {
-    return []; // unknown locale → skip the category check rather than throw
-  }
-}
 
