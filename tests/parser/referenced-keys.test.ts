@@ -78,3 +78,35 @@ describe("R11 follow-up — build output folders are never scanned for key refer
     }
   });
 });
+
+describe("a key mentioned only in a comment is not a reference (backlog: dead keys revived)", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "transia-refs-comments-"));
+    mkdirSync(join(dir, "src"), { recursive: true });
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("commented-out code and doc comments don't keep a key alive; real uses do", async () => {
+    writeFileSync(
+      join(dir, "src/A.tsx"),
+      [
+        `// return <p>{t("old_banner_aaaaaa")}</p>;`,
+        `/* t("old_footer_bbbbbb") */`,
+        `/** @see "old_docs_cccccc" */`,
+        `export const A = () => <p>{t("live_title_dddddd")}</p>;`,
+        `const url = "https://example.com"; // t("old_link_eeeeee")`,
+        `const re = /\\/\\//; t("after_regex_ffffff");`,
+        `{/* <span>{t("old_jsx_comment_111111")}</span> */}`,
+      ].join("\n"),
+    );
+    writeFileSync(join(dir, "src/b.ts"), `const s = "// not a comment"; export const K = "in_string_222222"; // "gone_333333"\n`);
+    const keys = await scanReferencedKeys(dir);
+    expect([...keys].sort()).toEqual(["after_regex_ffffff", "in_string_222222", "live_title_dddddd"]);
+  });
+
+  it("a file that doesn't parse keeps every key-shaped token (the safe direction for --prune)", async () => {
+    writeFileSync(join(dir, "src/Broken.tsx"), `export function B( {\n  // t("maybe_live_444444")\n`);
+    expect([...(await scanReferencedKeys(dir))]).toEqual(["maybe_live_444444"]);
+  });
+});

@@ -2,6 +2,11 @@ import { loadCredentials } from "../state/credentials.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { DEFAULT_TIMEOUT_MS } from "../utils/retry.js";
+
+/** Server error codes meaning "this CLI session is not valid" (→ re-login). */
+const SESSION_CODES = new Set(["session_invalid", "auth_header_missing"]);
+/** Server error codes that every later request would repeat — stop the run. */
+const STOP_CODES = new Set(["project_forbidden", "public_key", "plan_required", "monthly_limit"]);
 import { forgetVerification } from "../state/verify-cache.js";
 
 const DEFAULT_API_URL = "https://transia.dev";
@@ -127,10 +132,15 @@ export async function apiRequest<T>(
       // problem, not a logout: keep the session's verification (audit C3-7). The
       // server says which credential failed in `code`; older servers only in
       // prose, so the message match stays as the fallback.
+      // Only codes this CLI knows decide; an unknown one (a newer server's
+      // project_key_revoked, say) falls back to the message.
+      const byMessage = typeof body.error === "string" && /\bAPI key\b/i.test(body.error) && !/authentication token/i.test(body.error);
       const projectKey =
-        body.code !== undefined
-          ? body.code === "project_key_invalid"
-          : typeof body.error === "string" && /\bAPI key\b/i.test(body.error) && !/authentication token/i.test(body.error);
+        typeof body.code === "string" && /^project_key/.test(body.code)
+          ? true
+          : typeof body.code === "string" && SESSION_CODES.has(body.code)
+            ? false
+            : byMessage;
       if (projectKey) {
         throw new TransiaError(
           ExitCode.CONFIG_ERROR,
@@ -148,6 +158,14 @@ export async function apiRequest<T>(
       );
     }
     const error = (await res.json().catch(() => ({ error: "Unknown error" }))) as { error?: string; code?: string };
+    // Refusals that every later request would repeat (no access, no plan, quota
+    // used up) stop the run instead of failing each batch of each locale.
+    if (typeof error.code === "string" && STOP_CODES.has(error.code)) {
+      throw new TransiaError(ExitCode.CONFIG_ERROR, error.error || `Transia refused the request (${error.code}).`, {
+        status: res.status,
+        code: error.code,
+      });
+    }
     // Carry the HTTP status so callers can tell a reachable server's definitive
     // rejection (4xx) from a server-side/transport failure (5xx / fetch threw),
     // and the server's machine-readable code when it sends one.

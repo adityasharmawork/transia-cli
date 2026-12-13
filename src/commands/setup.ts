@@ -798,12 +798,29 @@ export function setupNextIntlPrefix(
 
   // 3. middleware.ts (Next <=15) / proxy.ts (Next >=16), next to the app
   //    (project root, or src/ for a src/app project so Next discovers it).
+  //    Guided mode writes it only once no route is left to move: the locale
+  //    middleware makes every page outside app/[locale] 404 — and init's SEO
+  //    answer now leads the default guided flow here (follow-ups review).
+  //    --move writes it inside its guarded, build-verified, rolled-back move.
   const mwPath = resolve(mwDir, mwFile);
   const mwRel = relative(projectRoot, mwPath);
   const anyMiddleware = ["middleware", "proxy"].some((b) =>
     ["ts", "js", "mjs"].some((e) => existsSync(resolve(mwDir, `${b}.${e}`))),
   );
-  if (!anyMiddleware) {
+  const appDirAbs = resolve(projectRoot, appDirRel);
+  const routesToMove =
+    !options.move && existsSync(appDirAbs)
+      ? computeMovePlan(
+          readdirSync(appDirAbs, { withFileTypes: true }).map((d) => ({ name: d.name, isDir: d.isDirectory() })),
+          appDirRel,
+        ).move.length
+      : 0;
+  if (!anyMiddleware && routesToMove > 0) {
+    skipped.push(
+      `${mwRel} not written yet — your routes aren't under ${appDirRel}/[locale], and the locale ${mwFile.startsWith("proxy") ? "proxy" : "middleware"} would make every page 404. ` +
+        "Move them (checklist below), then run `transia setup --seo` again to add it.",
+    );
+  } else if (!anyMiddleware) {
     mkdirSync(dirname(mwPath), { recursive: true });
     writeFileSync(mwPath, middlewareSource(mwRoutingImport), "utf-8");
     created.push(mwRel);
@@ -921,7 +938,8 @@ export function setupNextIntlPrefix(
           plan.gitMvCommands.map((c) => "      " + c).join("\n") +
           adaptNote +
           "\n      Heads-up: `git mv` relocates whole directories, so any git-ignored files inside moved route folders move too." +
-          "\n      (or re-run `transia setup --seo --move` to do this automatically with a build-verify rollback)",
+          `\n      Then re-run \`transia setup --seo\` to add the ${mwFile.startsWith("proxy") ? "proxy" : "middleware"}.` +
+          "\n      (or re-run `transia setup --seo --move` to do all of this automatically with a build-verify rollback)",
       );
     }
   }

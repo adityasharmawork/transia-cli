@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
+import { extname } from "node:path";
 import { glob } from "glob";
+import { parse } from "@babel/parser";
 
 /**
  * A quoted token shaped like a key Transia generates (`slug_` + 6 hex, or 16 hex
@@ -12,6 +14,36 @@ export function referencedKeysInText(text: string): Set<string> {
   const keys = new Set<string>();
   for (const m of text.matchAll(GENERATED_KEY_TOKEN)) keys.add(m[1]);
   return keys;
+}
+
+/**
+ * `text` with every comment blanked (same length, newlines kept), so a key
+ * mentioned only in commented-out code or a doc comment isn't a reference — it
+ * kept dead keys alive through --prune and revived them into new locales and
+ * coverage. Comment ranges come from Babel (strings, regexes, JSX and templates
+ * are handled exactly). A file that doesn't parse is returned unchanged: keeping
+ * a key is the safe direction.
+ */
+export function withoutComments(text: string, file: string): string {
+  const ext = extname(file).toLowerCase();
+  const plugins: Array<"typescript" | "jsx"> =
+    ext === ".ts" || ext === ".mts" || ext === ".cts" ? ["typescript"] : ext === ".tsx" ? ["typescript", "jsx"] : ["jsx"];
+  let comments: Array<{ start?: number | null; end?: number | null }> | null | undefined;
+  try {
+    const ast = parse(text, { sourceType: "unambiguous", plugins, errorRecovery: false, allowReturnOutsideFunction: true });
+    comments = ast.comments;
+  } catch {
+    return text;
+  }
+  if (!comments || comments.length === 0) return text;
+  let out = "";
+  let at = 0;
+  for (const c of comments) {
+    if (typeof c.start !== "number" || typeof c.end !== "number") continue;
+    out += text.slice(at, c.start) + text.slice(c.start, c.end).replace(/[^\n]/g, " ");
+    at = c.end;
+  }
+  return out + text.slice(at);
 }
 
 const CODE_FILES = "**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}";
@@ -51,7 +83,9 @@ export async function scanReferencedKeys(projectRoot: string): Promise<Set<strin
     } catch {
       continue; // unreadable file: nothing to reference
     }
-    for (const key of referencedKeysInText(text)) keys.add(key);
+    // Parse only files that mention a key-shaped token at all (cheap filter).
+    if (referencedKeysInText(text).size === 0) continue;
+    for (const key of referencedKeysInText(withoutComments(text, file))) keys.add(key);
   }
   return keys;
 }

@@ -14,11 +14,15 @@ export function isTypeScriptProject(projectRoot: string): boolean {
     "next.config.mts",
     "app/layout.tsx",
     "src/app/layout.tsx",
+    // SEO prefix mode: the root layout lives under [locale] once routes move.
+    "app/[locale]/layout.tsx",
+    "src/app/[locale]/layout.tsx",
     "src/main.tsx",
     "src/index.tsx",
   ].some((f) => existsSync(resolve(projectRoot, f))) ||
-    // …or any .ts/.tsx file at the top of the app / src directories.
-    ["app", "src/app", "src"].some((d) => {
+    // …or any .ts/.tsx file at the top of the app / src directories (or of a
+    // [locale] segment).
+    ["app", "src/app", "src", "app/[locale]", "src/app/[locale]"].some((d) => {
       try {
         return readdirSync(resolve(projectRoot, d)).some((n) => /\.(ts|tsx)$/.test(n) && !n.endsWith(".d.ts"));
       } catch {

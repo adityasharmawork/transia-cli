@@ -79,10 +79,14 @@ describe("C3-4 — JavaScript Next.js projects get JavaScript files", () => {
     expect(existsSync(join(root, "app", "[locale]", "layout.tsx"))).toBe(false);
     expect(existsSync(join(root, "app", "[locale]", "layout.js"))).toBe(false);
     expect(r.skipped.join("\n")).toMatch(/layout\.js/);
-    for (const f of ["i18n/routing.js", "i18n/navigation.js", "i18n/request.js", "middleware.js"]) {
+    for (const f of ["i18n/routing.js", "i18n/navigation.js", "i18n/request.js"]) {
       expect(existsSync(join(root, f)), f).toBe(true);
       expect(() => parsesAsJs(readFileSync(join(root, f), "utf8")), f).not.toThrow();
     }
+    // Routes aren't moved yet: the middleware would 404 them, so it comes after
+    // the move (follow-ups review) — and then as .js.
+    expect(existsSync(join(root, "middleware.js"))).toBe(false);
+    expect(r.skipped.join("\n")).toMatch(/middleware\.js not written yet/);
   });
 
   it("--seo --move: layout.js is moved AND adapted (no template layout.tsx beside it)", () => {
