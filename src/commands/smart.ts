@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import chalk from "chalk";
-import { select, confirm } from "@inquirer/prompts";
+import { select, confirm, input } from "@inquirer/prompts";
 import { loadCredentials } from "../state/credentials.js";
 import { loadConfig } from "../state/manager.js";
 import { computeCoverage } from "../translate/live.js";
@@ -230,16 +230,32 @@ export async function smartCommand(
       );
       console.log("");
     } else if (await ask(`Register this project on your Transia dashboard as "${name}"?`)) {
-      try {
-        const { wroteSecret } = await registerProject(projectRoot, state.config, name);
+      const register = async (as: string) => {
+        const { wroteSecret } = await registerProject(projectRoot, state.config!, as);
         protectGitignore(projectRoot, wroteSecret);
-        console.log(chalk.green("  Registered this project on the Transia dashboard."));
+        console.log(chalk.green(`  Registered this project on the Transia dashboard as "${as}".`));
+      };
+      try {
+        try {
+          await register(name);
+        } catch (error) {
+          // The name is taken (the dashboard can't rename projects): at a
+          // terminal, ask for another one instead of giving up.
+          if (!(error instanceof TransiaError && error.details?.status === 409) || options.yes) throw error;
+          const other = (
+            await input({
+              message: `Your dashboard already has a project named "${name}". Name for this project:`,
+              validate: (v) => (v.trim() && v.trim() !== name ? true : "Enter a different name."),
+            })
+          ).trim();
+          await register(other);
+        }
       } catch (error) {
         if (error instanceof TransiaError && error.details?.status === 409) {
           console.log(
             chalk.yellow(
               `  Your Transia dashboard already has a project named "${name}". If it's this project, put its projectId in ` +
-                "transia.config.json (and its API key in .env.local as TRANSIA_PROJECT_API_KEY); otherwise rename that project in the dashboard and run `transia` again.",
+                "transia.config.json (and its API key in .env.local as TRANSIA_PROJECT_API_KEY); otherwise run `transia` without --yes to register it under another name.",
             ),
           );
         } else {

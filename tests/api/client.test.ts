@@ -232,3 +232,43 @@ describe("managed provider forwards the catalog format (web contract)", () => {
     }
   });
 });
+
+describe("follow-ups review — codes the CLI doesn't know, and codes that must stop a run", () => {
+  let home: string;
+  let prevHome: string | undefined;
+  beforeEach(async () => {
+    const { mkdtempSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    prevHome = process.env.HOME;
+    home = mkdtempSync(join(tmpdir(), "transia-client-codes2-"));
+    process.env.HOME = home;
+  });
+  afterEach(async () => {
+    const { rmSync } = await import("node:fs");
+    vi.unstubAllGlobals();
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const reply = (status: number, body: Record<string, unknown>) =>
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status })));
+
+  it("an unknown 401 code falls back to the message (a future project_key_revoked isn't a logout)", async () => {
+    const { recordVerification, readVerifyCache } = await import("../../src/state/verify-cache");
+    recordVerification("secret-token", "u@example.com");
+    reply(401, { error: "Invalid project API key (revoked)", code: "project_key_revoked" });
+    const err = await apiRequest("/api/translate", { method: "POST" }).catch((e) => e);
+    expect(err.code).toBe(3);
+    expect(readVerifyCache()).not.toBeNull();
+  });
+
+  it("plan / access / quota refusals stop the run (CONFIG_ERROR), they aren't per-batch network errors", async () => {
+    for (const code of ["project_forbidden", "public_key", "plan_required", "monthly_limit"]) {
+      reply(code === "monthly_limit" ? 429 : 403, { error: `refused: ${code}`, code });
+      const err = await apiRequest("/api/translate", { method: "POST" }).catch((e) => e);
+      expect(err.code, code).toBe(3);
+      expect(err.details?.code).toBe(code);
+    }
+  });
+});

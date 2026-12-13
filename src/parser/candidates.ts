@@ -1020,6 +1020,15 @@ function isI18nTrans(name: any): boolean {
   );
 }
 
+/** Does an element's own text (direct children) contain i18next nesting syntax `$t(`? */
+function hasNestingSyntax(node: any): boolean {
+  return (node?.children ?? []).some(
+    (c: any) =>
+      (c.type === "JSXText" && c.value.includes("$t(")) ||
+      (c.type === "JSXExpressionContainer" && (staticStringValue(c.expression) ?? "").includes("$t(")),
+  );
+}
+
 /** Is `path` inside one of NON_COPY_ELEMENTS (as a child, attribute value or deeper)? */
 function insideNonCopyElement(path: any): boolean {
   for (let p = path.parentPath; p; p = p.parentPath) {
@@ -1806,6 +1815,13 @@ export function recordCandidates(
   // are suppressed. A run inside an already-claimed region is skipped.
   function recordRunVisitor(path: any): void {
     if (isConsumed(path.node)) return;
+    // i18next: copy saying "$t(" would be resolved as a nested key, so it isn't
+    // recorded — and the REST of its sentence must not be translated around it
+    // either (it split around markup into half-translated fragments).
+    if (!icu && hasNestingSyntax(path.node)) {
+      consumed.push(contentRegion(path.node));
+      return;
+    }
     const own = path.node.openingElement?.name;
     if (own?.type === "JSXIdentifier" && NON_COPY_ELEMENTS.has(own.name)) return;
     if (isI18nTrans(own)) return;

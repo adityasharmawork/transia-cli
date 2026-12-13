@@ -13,6 +13,12 @@ vi.mock("../../src/commands/login", () => ({ loginCommand: vi.fn() }));
 vi.mock("../../src/commands/setup", () => ({ setupCommand: vi.fn() }));
 vi.mock("../../src/commands/widget", () => ({ widgetCommand: vi.fn() }));
 vi.mock("../../src/commands/apply", () => ({ applyCommand: vi.fn() }));
+vi.mock("@inquirer/prompts", () => ({
+  select: vi.fn(async () => "exit"),
+  confirm: vi.fn(async () => true),
+  input: vi.fn(async () => ""),
+  checkbox: vi.fn(async () => []),
+}));
 
 import { smartCommand } from "../../src/commands/smart";
 import { statusCommand } from "../../src/commands/status";
@@ -208,6 +214,19 @@ describe("smart mode retries project registration (C3-12 / E3-3)", () => {
     await smartCommand(project, { yes: true });
     expect(createProject).not.toHaveBeenCalled();
     expect(out.join("\n")).toMatch(/isn't registered.*run `transia` in a terminal/s);
+  });
+
+  it("a name conflict at a terminal asks for another name and registers under it", async () => {
+    fixture({ projectId: null });
+    const prompts = await import("@inquirer/prompts");
+    const inputSpy = vi.mocked(prompts.input).mockResolvedValue("my-app-web");
+    vi.mocked(createProject)
+      .mockRejectedValueOnce(new TransiaError(ExitCode.GENERAL_ERROR, "API error (409): taken", { status: 409, code: "project_name_taken" }))
+      .mockResolvedValueOnce({ project: { _id: "proj_2", name: "my-app-web", publicKey: "pk_2", apiKey: "k2" } });
+    await atTty(() => smartCommand(project, {}));
+    expect(inputSpy).toHaveBeenCalled();
+    expect(vi.mocked(createProject).mock.calls[1][0].name).toBe("my-app-web");
+    expect(loadConfig(project).projectId).toBe("proj_2");
   });
 
   it("a name conflict (409) says so instead of promising a retry", async () => {

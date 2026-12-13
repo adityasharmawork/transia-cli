@@ -106,3 +106,10 @@ describe("i18next nesting syntax in literal copy (backlog)", () => {
     ]);
   });
 });
+
+describe("follow-ups review — $t( in a sentence split around markup", () => {
+  it("the whole element stays untranslated (no half-translated sentence)", () => {
+    expect(messages(`<p>Hello <b>world</b>, call $t(key) here</p>`)).toEqual([]);
+    expect(messages(`<div><p>Other copy</p></div>`)).toEqual(["Other copy"]);
+  });
+});

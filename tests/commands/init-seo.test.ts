@@ -55,13 +55,21 @@ const config = () => JSON.parse(readFileSync(join(dir, "transia.config.json"), "
 const nextApp = () => writeFileSync(join(dir, "package.json"), JSON.stringify({ dependencies: { next: "15.5.0" } }));
 
 describe("init — SEO routing question", () => {
-  it("a public Next.js site gets prefix routing and its site URL (normalized to the origin)", async () => {
+  it("a public Next.js site gets prefix routing and its site URL (no trailing slash)", async () => {
     nextApp();
     answers.seo = true;
-    answers.url = "https://example.com/some/page/";
+    answers.url = "https://example.com/";
     await initCommand(dir);
     expect(config().routing).toBe("prefix");
     expect(config().siteUrl).toBe("https://example.com");
+  });
+
+  it("a site served under a sub-path keeps it (hreflang/sitemap URLs must point there)", async () => {
+    nextApp();
+    answers.seo = true;
+    answers.url = "https://example.com/docs/?ref=x#top";
+    await initCommand(dir);
+    expect(config().siteUrl).toBe("https://example.com/docs");
   });
 
   it("answering no keeps cookie mode and asks no URL", async () => {

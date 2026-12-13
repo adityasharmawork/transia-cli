@@ -6,6 +6,8 @@ import {
   writeFileSync,
   existsSync,
   readFileSync,
+  readdirSync,
+  renameSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -47,15 +49,17 @@ describe("setupNextIntlPrefix (scaffold; default, no --move)", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it("scaffolds routing/navigation/request + proxy.ts (Next 16) without moving routes", () => {
+  it("scaffolds routing/navigation/request without moving routes — and NO proxy yet (it would 404 every unmoved route)", () => {
     const res = setupNextIntlPrefix(dir, config, "npm", {});
 
     expect(existsSync(resolve(dir, "i18n/routing.ts"))).toBe(true);
     expect(existsSync(resolve(dir, "i18n/navigation.ts"))).toBe(true);
     expect(existsSync(resolve(dir, "i18n/request.ts"))).toBe(true);
-    // Next 16 -> proxy.ts, not middleware.ts
-    expect(existsSync(resolve(dir, "proxy.ts"))).toBe(true);
+    // Routes still live outside app/[locale]: the locale proxy would 404 them
+    // (follow-ups review). It is written once they are moved.
+    expect(existsSync(resolve(dir, "proxy.ts"))).toBe(false);
     expect(existsSync(resolve(dir, "middleware.ts"))).toBe(false);
+    expect(res.skipped.join("\n")).toMatch(/proxy\.ts not written yet.*404.*setup --seo/s);
     // A root layout exists, so the default must NOT write a template that would
     // collide with the printed `git mv app/layout.tsx app/[locale]/layout.tsx`.
     expect(existsSync(resolve(dir, "app/[locale]/layout.tsx"))).toBe(false);
@@ -71,18 +75,28 @@ describe("setupNextIntlPrefix (scaffold; default, no --move)", () => {
     expect(readFileSync(resolve(dir, "i18n/routing.ts"), "utf8")).toContain(
       'localePrefix: "as-needed"',
     );
-    expect(readFileSync(resolve(dir, "proxy.ts"), "utf8")).toContain("createMiddleware(routing)");
-
     // Guided move checklist is surfaced, including moving + adapting the layout.
     const notes = res.skipped.join("\n");
     expect(notes).toMatch(/git mv .*\[locale\]/);
     expect(notes).toMatch(/git mv "app\/layout\.tsx"/);
     expect(notes).toMatch(/adapt the moved app\/\[locale\]\/layout\.tsx/i);
+    expect(notes).toMatch(/re-run `transia setup --seo` to add the proxy/);
 
     // No siteUrl -> no sitemap/metadata, just a note to set it.
     expect(existsSync(resolve(dir, "i18n/metadata.ts"))).toBe(false);
     expect(existsSync(resolve(dir, "app/sitemap.ts"))).toBe(false);
     expect(notes).toMatch(/siteUrl/);
+  });
+
+  it("once the routes are under app/[locale], re-running writes proxy.ts (Next 16)", () => {
+    mkdirSync(resolve(dir, "app", "[locale]"), { recursive: true });
+    for (const f of readdirSync(resolve(dir, "app"))) {
+      if (f !== "[locale]") renameSync(resolve(dir, "app", f), resolve(dir, "app", "[locale]", f));
+    }
+    setupNextIntlPrefix(dir, config, "npm", {});
+    expect(existsSync(resolve(dir, "proxy.ts"))).toBe(true);
+    expect(existsSync(resolve(dir, "middleware.ts"))).toBe(false);
+    expect(readFileSync(resolve(dir, "proxy.ts"), "utf8")).toContain("createMiddleware(routing)");
   });
 
   it("writes i18n/metadata.ts + app/sitemap.ts when siteUrl is set", () => {
@@ -111,9 +125,9 @@ describe("setupNextIntlPrefix (scaffold; default, no --move)", () => {
       resolve(sdir, "package.json"),
       JSON.stringify({ dependencies: { next: "16.1.6", "next-intl": "4.0.0" } }),
     );
-    mkdirSync(resolve(sdir, "src", "app"), { recursive: true });
+    mkdirSync(resolve(sdir, "src", "app", "[locale]"), { recursive: true });
     writeFileSync(
-      resolve(sdir, "src", "app", "layout.tsx"),
+      resolve(sdir, "src", "app", "[locale]", "layout.tsx"),
       `export default function L({ children }: { children: React.ReactNode }) { return <html><body>{children}</body></html>; }`,
     );
     try {
@@ -139,5 +153,19 @@ describe("setupNextIntlPrefix (scaffold; default, no --move)", () => {
     setupNextIntlPrefix(dir, config, "npm", {});
     const res2 = setupNextIntlPrefix(dir, config, "npm", {});
     expect(res2.created).toEqual([]);
+  });
+});
+
+describe("TypeScript detection after routes moved under [locale] (follow-ups)", () => {
+  it("app/[locale]/layout.tsx is a TS signal (no tsconfig yet)", async () => {
+    const { isTypeScriptProject } = await import("../../src/utils/project");
+    const d = mkdtempSync(resolve(tmpdir(), "transia-ts-locale-"));
+    try {
+      mkdirSync(resolve(d, "app", "[locale]"), { recursive: true });
+      writeFileSync(resolve(d, "app", "[locale]", "layout.tsx"), "export default function L(){return null}");
+      expect(isTypeScriptProject(d)).toBe(true);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
   });
 });

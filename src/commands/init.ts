@@ -106,16 +106,16 @@ async function promptOptions(framework: string) {
   if (framework === "Next.js" && outputFormat === "next-intl") {
     const seo = await confirm({
       message:
-        "Is this a public site where search traffic matters? Each language then gets its own URL (/es/pricing) — recommended for marketing sites; apps behind a login don't need it.",
+        "Is this a public site where search traffic matters? Each language then gets its own URL (/es/pricing) and your pages move under app/[locale] (setup guides you, or does it with a build check) — recommended for marketing sites; apps behind a login don't need it.",
       default: false,
     });
     if (seo) {
       routing = "prefix";
       const url = await input({
         message: "Site URL, for hreflang links and the sitemap (e.g. https://example.com) — leave empty to skip:",
-        validate: (v) => v.trim() === "" || siteOrigin(v) !== null || "Enter an absolute http(s) URL like https://example.com",
+        validate: (v) => v.trim() === "" || siteBase(v) !== null || "Enter an absolute http(s) URL like https://example.com",
       });
-      siteUrl = siteOrigin(url) ?? undefined;
+      siteUrl = siteBase(url) ?? undefined;
     }
   }
 
@@ -167,11 +167,15 @@ async function promptOptions(framework: string) {
   return { outputFormat, targetLocales, provider: providerName, providerPriority, routing, siteUrl };
 }
 
-/** The origin of an absolute http(s) URL ("https://example.com/x/" → "https://example.com"), else null. */
-function siteOrigin(value: string): string | null {
+/**
+ * The site's base URL from an absolute http(s) URL: origin + path, without a
+ * trailing slash, query or hash ("https://example.com/docs/?x" →
+ * "https://example.com/docs" — a site served under a sub-path keeps it), else null.
+ */
+function siteBase(value: string): string | null {
   try {
     const u = new URL(value.trim());
-    return u.protocol === "http:" || u.protocol === "https:" ? u.origin : null;
+    return u.protocol === "http:" || u.protocol === "https:" ? u.origin + u.pathname.replace(/\/+$/, "") : null;
   } catch {
     return null;
   }
