@@ -84,7 +84,13 @@ export function toI18nextPluralEntries(message: string, locale: string): I18next
     // it first for 0 in every language).
     if (one.routeZero && forms.zero === undefined) forms.zero = other;
   }
-  for (const c of ["two", "few", "many"]) if (cats.includes(c) && arms.has(c)) forms[c] = arms.get(c)!;
+  for (const c of ["two", "few", "many"]) {
+    if (!cats.includes(c)) continue;
+    // A category meaning exactly N (ar/he `two` = 2) can hold an exact `=N` text.
+    const only = membersOf(locale, c);
+    const text = arms.get(c) ?? (only.length === 1 ? arms.get(`=${only[0]}`) : undefined);
+    if (text !== undefined) forms[c] = text;
+  }
   forms.other = other;
   for (const c of Object.keys(forms)) forms[c] = toI18nextText(forms[c]);
   return { base: forms.other, forms };

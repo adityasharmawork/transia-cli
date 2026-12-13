@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { computeMovePlan } from "../setup/next-prefix.js";
+import { existsSync, readFileSync } from "node:fs";
+import { routesOutsideLocale } from "../setup/next-prefix.js";
 import { basename, resolve } from "node:path";
 import chalk from "chalk";
 import { select, confirm, input } from "@inquirer/prompts";
@@ -121,14 +121,7 @@ async function detectWorkflowState(projectRoot: string): Promise<WorkflowState> 
     //    per-language URLs (guided setup holds the middleware back) — cycle 4.
     if (config.routing === "prefix") {
       const appDir = ["src/app", "app"].map((d) => resolve(projectRoot, d)).find((d) => existsSync(d));
-      if (appDir) {
-        try {
-          const entries = readdirSync(appDir, { withFileTypes: true }).map((d) => ({ name: d.name, isDir: d.isDirectory() }));
-          prefixPending = computeMovePlan(entries).move.length > 0;
-        } catch {
-          prefixPending = false;
-        }
-      }
+      if (appDir) prefixPending = routesOutsideLocale(appDir);
     }
   }
 
@@ -414,11 +407,13 @@ export async function smartCommand(
 
   // SEO prefix mode with unmoved routes: the move is the last step. It needs a
   // clean git tree (commits are the user's call), so say exactly what to run.
-  if (state.prefixPending) {
+  if (state.prefixPending && state.config) {
+    const appRel = existsSync(resolve(projectRoot, "src", "app")) ? "src/app" : "app";
+    const sample = state.config.targetLocales[0] ?? "es";
     console.log(
       chalk.yellow(
-        "  Last step: commit your changes, then run `transia setup --seo --move` — it moves your routes under app/[locale] " +
-          "(verified with next build, rolled back on failure) and adds the locale middleware. Until then there are no /es/… URLs.",
+        `  ${readiness.applied ? "Last step" : "Then"}: commit your changes, then run \`transia setup --seo --move\` — it moves your routes under ${appRel}/[locale] ` +
+          `(verified with next build, rolled back on failure) and adds the locale middleware. Until then there are no /${sample}/… URLs.`,
       ),
     );
     console.log("");

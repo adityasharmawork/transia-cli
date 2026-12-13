@@ -189,3 +189,26 @@ describe("C4-4: no 'manual step' notes about Transia's own prefix files", () => 
     }
   });
 });
+
+describe("cycle-4 review — finished [locale] apps aren't asked to move anything", () => {
+  it("computeMovePlan never moves dotfiles (git mv of an untracked .DS_Store fails)", async () => {
+    const { computeMovePlan } = await import("../../src/setup/next-prefix");
+    expect(computeMovePlan([{ name: ".DS_Store", isDir: false }, { name: "page.tsx", isDir: false }]).move).toEqual(["page.tsx"]);
+  });
+  it("guided setup prints no move checklist, and --move moves nothing, when every page is under [locale]", () => {
+    const d = mkdtempSync(resolve(tmpdir(), "transia-c4-done-"));
+    try {
+      writeFileSync(resolve(d, "package.json"), JSON.stringify({ dependencies: { next: "15.5.4", "next-intl": "4.0.0" } }));
+      mkdirSync(resolve(d, "app", "[locale]"), { recursive: true });
+      writeFileSync(resolve(d, "app", "[locale]", "page.tsx"), "export default function P(){return null}");
+      for (const f of ["layout.tsx", "not-found.tsx", ".DS_Store"]) writeFileSync(resolve(d, "app", f), "export default function X(){return null}");
+      const guided = setupNextIntlPrefix(d, config, "npm", {});
+      expect(guided.skipped.join("\n")).not.toMatch(/git mv/);
+      const moved = setupNextIntlPrefix(d, config, "npm", { move: true }, () => true);
+      expect(moved.skipped.join("\n")).toMatch(/already under app\/\[locale\]/);
+      expect(existsSync(resolve(d, "app", "layout.tsx"))).toBe(true);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+});

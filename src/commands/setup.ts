@@ -38,12 +38,13 @@ import {
   nextMajorFromPackage,
   middlewareFilename,
   computeMovePlan,
+  routesOutsideLocale,
   transformLayoutForPrefix,
   metadataHelperModule,
   sitemapModule,
 } from "../setup/next-prefix.js";
 import { safeWriteFile, WRITTEN_SUFFIX } from "../transform/safe-write.js";
-import { computeCoverage } from "../translate/live.js";
+import { readCatalogs } from "../output/reader.js";
 import { detectApplied } from "./smart-helpers.js";
 import type { TransiaConfig } from "../state/schema.js";
 
@@ -698,9 +699,18 @@ export function setupNextIntlPrefix(
   const skipped: string[] = [];
   const allLocales = [config.sourceLocale, ...config.targetLocales];
 
+  // Every page already under [locale] (incl. the next-intl docs' root layout +
+  // not-found pattern): --move has nothing to move, so it needs no clean tree
+  // and must not try to move the root layout (cycle-4 review).
+  const appRelPre = existsSync(resolve(projectRoot, "src", "app")) ? "src/app" : "app";
+  const alreadyMoved =
+    !!options.move &&
+    existsSync(resolve(projectRoot, appRelPre, "[locale]")) &&
+    !routesOutsideLocale(resolve(projectRoot, appRelPre));
+
   // --move preconditions, checked BEFORE any writes so the clean-tree gate is
   // meaningful and rollback (`git reset --hard`) can't uninstall dependencies.
-  if (options.move) {
+  if (options.move && !alreadyMoved) {
     if (!isInstalled(projectRoot, "next-intl")) {
       throw new TransiaError(
         ExitCode.CONFIG_ERROR,
@@ -795,7 +805,7 @@ export function setupNextIntlPrefix(
   const requestRel = relPosix(projectRoot, requestPath);
   if (!existsSync(requestPath)) {
     writeNew(requestPath, prefixRequestConfig(config.output.path), requestRel);
-  } else if (!readFileSync(requestPath, "utf-8").includes("requestLocale")) {
+  } else if (!/await\s+requestLocale\b/.test(readFileSync(requestPath, "utf-8"))) {
     // (Transia's own prefix request.ts already reads it — no note for that.)
     skipped.push(`${requestRel} exists — ensure it reads \`requestLocale\` (prefix mode), not a cookie.`);
   }
@@ -812,14 +822,8 @@ export function setupNextIntlPrefix(
     ["ts", "js", "mjs"].some((e) => existsSync(resolve(mwDir, `${b}.${e}`))),
   );
   const appDirAbs = resolve(projectRoot, appDirRel);
-  const routesToMove =
-    !options.move && existsSync(appDirAbs)
-      ? computeMovePlan(
-          readdirSync(appDirAbs, { withFileTypes: true }).map((d) => ({ name: d.name, isDir: d.isDirectory() })),
-          appDirRel,
-        ).move.length
-      : 0;
-  if (!anyMiddleware && routesToMove > 0) {
+  const routesToMove = !options.move && existsSync(appDirAbs) && routesOutsideLocale(appDirAbs);
+  if (!anyMiddleware && routesToMove) {
     skipped.push(
       `${mwRel} not written yet — your routes aren't under ${appDirRel}/[locale], and the locale ${mwFile.startsWith("proxy") ? "proxy" : "middleware"} would make every page 404. ` +
         "Move them (checklist below), then run `transia setup --seo` again to add it.",
@@ -834,7 +838,8 @@ export function setupNextIntlPrefix(
       .flatMap((b) => ["ts", "js", "mjs"].map((e) => resolve(mwDir, `${b}.${e}`)))
       .filter((f) => existsSync(f));
     // (Transia's own middleware already calls it — no note for that.)
-    if (!existing.some((f) => readFileSync(f, "utf-8").includes("createMiddleware("))) {
+    const isNextIntl = (src: string) => /from\s+["']next-intl\/middleware["']/.test(src) && /createMiddleware\s*\(/.test(src);
+    if (!existing.some((f) => isNextIntl(readFileSync(f, "utf-8")))) {
       skipped.push(`${mwRel} (or an existing middleware/proxy) — ensure it calls createMiddleware(routing).`);
     }
   }
@@ -892,7 +897,7 @@ export function setupNextIntlPrefix(
     const sitemapRel = relPosix(projectRoot, sitemapPath);
     if (existsSync(sitemapPath)) {
       // (Transia's own sitemap already lists the alternates — no note for that.)
-      if (!readFileSync(sitemapPath, "utf-8").includes("languages")) {
+      if (!/alternates\s*:\s*\{[\s\S]*?languages/.test(readFileSync(sitemapPath, "utf-8"))) {
         skipped.push(`${sitemapRel} exists — add per-locale alternates.languages yourself.`);
       }
     } else {
@@ -912,6 +917,10 @@ export function setupNextIntlPrefix(
   if (options.move) {
     if (!existsSync(appAbs)) {
       skipped.push(`${appDirRel} not found — nothing to move.`);
+      return { installed, created, skipped };
+    }
+    if (alreadyMoved) {
+      skipped.push(`Routes are already under ${appDirRel}/[locale] — nothing to move.`);
       return { installed, created, skipped };
     }
     const build = runBuild ?? ((root: string) => runNextBuild(root, pm, !!options.verbose));
@@ -942,7 +951,9 @@ export function setupNextIntlPrefix(
       isDir: d.isDirectory(),
     }));
     const plan = computeMovePlan(entries, appDirRel);
-    if (plan.move.length > 0) {
+    // Only while real pages/route handlers sit outside [locale] (a root layout
+    // or not-found next to a finished [locale] is a valid next-intl layout).
+    if (plan.move.length > 0 && routesOutsideLocale(appAbs)) {
       const adaptNote = hasRootLayout
         ? `\n      Then adapt the moved ${appDirRel}/[locale]/${rootLayoutName} for next-intl (read \`locale\` from params, set <html lang>, wrap with <NextIntlClientProvider>).`
         : "";
@@ -1258,17 +1269,20 @@ export async function pendingNextSteps(
   prefix: boolean,
 ): Promise<Array<{ command: string; why: string }>> {
   const steps: Array<{ command: string; why: string }> = [];
-  let coverage: Awaited<ReturnType<typeof computeCoverage>> | null = null;
+  // Cheap checks only (no extraction: it re-printed parse warnings under the
+  // summary and doubled the work when smart mode runs setup — cycle-4 review).
+  const appDir = ["src/app", "app"].map((d) => resolve(projectRoot, d)).find((d) => existsSync(d));
+  if (prefix && config.output.format === "next-intl" && appDir && routesOutsideLocale(appDir)) {
+    steps.push({ command: "transia setup --seo --move", why: "after committing, to move your routes under [locale] (or follow the checklist above)" });
+  }
+  let translated = false;
   try {
-    coverage = await computeCoverage(projectRoot, config);
+    const catalogs = readCatalogs(resolve(projectRoot, config.output.path), config.output.format, config.targetLocales);
+    translated = config.targetLocales.every((l) => Object.keys(catalogs.get(l) ?? {}).length > 0);
   } catch {
-    coverage = null;
+    translated = false;
   }
-  const started = !!coverage && coverage.locales.some((l) => l.translated > 0);
-  const complete = !!coverage && coverage.total > 0 && coverage.locales.every((l) => l.missing === 0);
-  if (!complete) {
-    steps.push({ command: "transia translate", why: started ? "to fill the missing translations" : "to generate translation files" });
-  }
+  if (!translated) steps.push({ command: "transia translate", why: "to generate translation files" });
   if (!detectApplied(projectRoot, config.include, config.exclude)) {
     steps.push({ command: "transia apply", why: "to replace hardcoded strings with t() calls" });
   }

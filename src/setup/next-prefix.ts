@@ -1,3 +1,5 @@
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
 /**
  * Generators for next-intl "prefix mode" (SEO URL-prefix routing): a shared
  * routing object, locale-aware navigation helpers, a request config that reads
@@ -107,6 +109,8 @@ export function computeMovePlan(entries: AppEntry[], appRel = "app"): MovePlan {
   const plan: MovePlan = { move: [], keep: [], moves: [], gitMvCommands: [] };
   for (const e of entries) {
     if (e.name === "[locale]") continue; // already the target segment
+    // Dotfiles (.DS_Store) aren't routes — and moving an untracked one fails.
+    if (e.name.startsWith(".")) continue;
     const keep = (e.isDir && e.name === "api") || (!e.isDir && isKeptFile(e.name));
     if (keep) {
       plan.keep.push(e.name);
@@ -536,4 +540,32 @@ export function transformLayoutForPrefix(
   }
 
   return { output, wrapped: true };
+}
+
+const ROUTE_FILE = /^(page|route)\.(t|j)sx?$|^(page|route)\.m(t|j)s$|^page\.mdx?$/;
+
+/**
+ * Are there pages or route handlers outside app/[locale] (and outside api/)? —
+ * i.e. would the locale middleware 404 something. Only real routes count:
+ * a root layout / not-found / globals.css / metadata files and dotfiles
+ * (.DS_Store) are fine where they are (computeMovePlan moves more, so it's no
+ * "done yet?" check — cycle-4 review).
+ */
+export function routesOutsideLocale(appAbs: string): boolean {
+  const walk = (dir: string, depth: number): boolean => {
+    let entries: Array<{ name: string; isDir: boolean }>;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true }).map((d) => ({ name: d.name, isDir: d.isDirectory() }));
+    } catch {
+      return false;
+    }
+    for (const e of entries) {
+      if (e.name.startsWith(".") || e.name === "node_modules") continue;
+      if (depth === 0 && (e.name === "[locale]" || e.name === "api")) continue;
+      if (!e.isDir && ROUTE_FILE.test(e.name)) return true;
+      if (e.isDir && depth < 12 && walk(join(dir, e.name), depth + 1)) return true;
+    }
+    return false;
+  };
+  return walk(appAbs, 0);
 }

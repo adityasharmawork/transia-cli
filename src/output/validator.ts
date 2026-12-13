@@ -406,11 +406,4 @@ function shapeOf(
   return shape;
 }
 
-function requiredCategories(locale: string): readonly string[] {
-  try {
-    return new Intl.PluralRules(locale).resolvedOptions().pluralCategories;
-  } catch {
-    return []; // unknown locale → skip the category check rather than throw
-  }
-}
 

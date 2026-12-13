@@ -59,3 +59,32 @@ describe("C4-5: setup's next steps list only what's left", () => {
     expect(await pendingNextSteps(dir, config, false)).toEqual([]);
   });
 });
+
+describe("cycle-4 review — exact forms for i18next, and what counts as unmoved routes", () => {
+  it("i18next stores an exact =2 as _two where two means exactly 2 (ar, he) — so the validator may accept it", async () => {
+    const { toI18nextPluralEntries } = await import("../../src/output/i18next-plural");
+    const ar = "{count, plural, =0 {لا ملفات} =1 {ملف واحد} one {ملف} =2 {ملفان} few {# ملفات} many {# ملفًا} other {# ملف}}";
+    expect(toI18nextPluralEntries(ar, "ar")!.forms.two).toBe("ملفان");
+    const src = "{count, plural, =1 {One file} other {# files}}";
+    expect(validateTranslation("k", src, ar, "ar", "i18next", { quiet: true }).warnings.join(" ")).not.toMatch(/two/);
+  });
+
+  it("a finished app/[locale] with .DS_Store, a root layout + not-found and globals.css has no unmoved routes", async () => {
+    const { routesOutsideLocale } = await import("../../src/setup/next-prefix");
+    const d = mkdtempSync(join(tmpdir(), "transia-c4-moved-"));
+    try {
+      mkdirSync(join(d, "[locale]", "about"), { recursive: true });
+      writeFileSync(join(d, "[locale]", "page.tsx"), "");
+      writeFileSync(join(d, "[locale]", "about", "page.tsx"), "");
+      for (const f of [".DS_Store", "layout.tsx", "not-found.tsx", "globals.css", "sitemap.ts", "favicon.ico"]) writeFileSync(join(d, f), "");
+      mkdirSync(join(d, "api", "health"), { recursive: true });
+      writeFileSync(join(d, "api", "health", "route.ts"), "");
+      expect(routesOutsideLocale(d)).toBe(false);
+      mkdirSync(join(d, "(marketing)", "pricing"), { recursive: true });
+      writeFileSync(join(d, "(marketing)", "pricing", "page.tsx"), "");
+      expect(routesOutsideLocale(d)).toBe(true);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+});

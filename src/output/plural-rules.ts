@@ -9,8 +9,19 @@ export function categoriesOf(locale: string): string[] {
   }
 }
 
-/** Whole numbers 0–1000 in one of the locale's categories (lv zero: [0, 10, 11, …]). */
+const membersCache = new Map<string, number[]>();
+
+/** Whole numbers 0–1000 in one of the locale's categories (lv zero: [0, 10, 11, …]). Cached per locale. */
 export function membersOf(locale: string, category: string): number[] {
+  const key = `${locale}\u0000${category}`;
+  const hit = membersCache.get(key);
+  if (hit) return hit;
+  const got = computeMembers(locale, category);
+  membersCache.set(key, got);
+  return got;
+}
+
+function computeMembers(locale: string, category: string): number[] {
   try {
     const pr = new Intl.PluralRules(locale);
     const out: number[] = [];
@@ -87,8 +98,9 @@ export function splitPlural(message: string): { arg: string; arms: Map<string, s
 
 /**
  * The categories some whole number 0–1000 actually reaches, plus `other` (ICU
- * requires it). es/fr/pt/it `many` exists only for 1,000,000+ — demanding it
- * warned on every plural (audit cycle 4).
+ * requires it). Drops only `many` in practice: es/fr/pt/it/ca/br… use it for
+ * exact multiples of 1,000,000, cs/sk/lt for decimals — demanding it warned on
+ * every plural (audit cycle 4).
  */
 export function reachableCategories(locale: string): string[] {
   return categoriesOf(locale).filter((c) => c === "other" || membersOf(locale, c).length > 0);
