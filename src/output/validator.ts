@@ -1,6 +1,7 @@
 import { parse, TYPE, type MessageFormatElement } from "@formatjs/icu-messageformat-parser";
 import { logger } from "../utils/logger.js";
 import { oneIsExactlyOne, oneMembers, splitPlural } from "./plural-rules.js";
+import { toI18nextPluralEntries } from "./i18next-plural.js";
 
 export interface ValidationResult {
   valid: boolean;
@@ -147,6 +148,10 @@ export function validateTranslation(
           errors.push(
             `"${key}": plural message lost its {count, plural, …} structure in translation`,
           );
+        } else if (format === "i18next" && !toI18nextPluralEntries(translated, targetLocale)) {
+          // i18next stores a plural as key_one/key_other …: the translation must be
+          // ONE whole-message plural on {count} with an `other` form (R14 review).
+          errors.push(`"${key}": plural translation can't be stored as i18next plural forms (it must be one {count, plural, …} message with an "other" form)`);
         } else {
           let required: readonly string[] = [];
           try {
@@ -189,12 +194,40 @@ export function validateTranslation(
   // covers 21, 31 … (ru, uk, hr) or 0 (fr) reads "one" for those counts — real
   // model output (R14). Both formats; the i18next writer avoids using it.
   if (targetLocale && PLURAL_HEADER.test(original)) {
-    const one = splitPlural(translated)?.arms.get("one");
-    const others = oneMembers(targetLocale).filter((n) => n !== 1);
-    if (one !== undefined && !one.includes("#") && others.length > 0) {
+    const split = splitPlural(translated);
+    const one = split?.arms.get("one");
+    // Numbers the literal form would really be shown for: not those an exact
+    // `=N` form catches, nor 0 where the i18next writer routes it to `_zero`.
+    const exact = new Set([...(split?.arms.keys() ?? [])].filter((k) => /^=\d+$/.test(k)).map((k) => Number(k.slice(1))));
+    const members = oneMembers(targetLocale);
+    const zeroRouted = format === "i18next" && members.every((n) => n <= 1);
+    const others = members.filter((n) => n !== 1 && !exact.has(n) && !(zeroRouted && n === 0));
+    const showsCount = one !== undefined && (one.includes("#") || one.includes(`{${split!.arg}}`));
+    if (one !== undefined && !showsCount && others.length > 0) {
       warnings.push(
         `"${key}": the "one" form has no # — in ${targetLocale} it is also used for ${others.slice(0, 3).join(", ")}${others.length > 3 ? " …" : ""}, which would read as one; write it with #`,
       );
+    }
+    // i18next: every value must survive in every form (next-intl's ICU check
+    // above covers its path); a dropped or renamed {name} renders literally.
+    if (format === "i18next" && split) {
+      const names = (m: string) => new Set([...m.matchAll(/\{([A-Za-z0-9_]+)\}/g)].map((x) => x[1]).filter((n) => n !== split.arg));
+      const orig = splitPlural(original)?.arms ?? new Map<string, string>();
+      const want = new Set([...orig.values()].flatMap((t) => [...names(t)]));
+      for (const [sel, text] of split.arms) {
+        const got = names(text);
+        const extra = [...got].filter((n) => !want.has(n));
+        // The matching original form: same selector, =1 for `one`, =0 for
+        // `zero`, else `other` — its values must all still be there.
+        const ref = orig.get(sel) ?? (sel === "one" ? orig.get("=1") : sel === "zero" ? orig.get("=0") : undefined) ?? orig.get("other") ?? "";
+        const missing = [...names(ref)].filter((n) => !got.has(n));
+        if (extra.length > 0 || missing.length > 0) {
+          errors.push(
+            `"${key}": plural form "${sel}" ${extra.length > 0 ? `has unknown {${extra.join("}, {")}}` : `lost {${missing.join("}, {")}}`}`,
+          );
+          break;
+        }
+      }
     }
   }
 
