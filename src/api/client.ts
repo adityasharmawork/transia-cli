@@ -2,7 +2,8 @@ import { loadCredentials } from "../state/credentials.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
 import { DEFAULT_TIMEOUT_MS } from "../utils/retry.js";
-import { setByProjectFile } from "../utils/env.js";
+import { apiUrlFromOperator, operatorToken } from "../utils/env.js";
+import { isHttpsBase, isLocalhost, withoutTrailingSlash } from "./origin.js";
 
 /** Server error codes meaning "this CLI session is not valid" (→ re-login). */
 const SESSION_CODES = new Set(["session_invalid", "auth_header_missing"]);
@@ -21,15 +22,6 @@ export const VERIFY_TIMEOUT_MS = 15_000;
 let _httpWarningShown = false;
 let _overrideWarningShown = false;
 
-function isHttpsOrigin(raw: string): boolean {
-  try {
-    const u = new URL(raw);
-    return u.protocol === "https:" && !u.username && !u.password;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Why a non-local TRANSIA_API_URL can't receive this request's token, or null
  * when it may. Only a token the operator put in the real environment
@@ -38,35 +30,17 @@ function isHttpsOrigin(raw: string): boolean {
  * from a project's .env never receives a token (a cloned repo controls it).
  */
 function overrideRefusal(env: string, envToken: boolean): string | null {
-  if (setByProjectFile("TRANSIA_API_URL")) {
-    return "TRANSIA_API_URL comes from this project's .env files, which never decide where your token is sent. Set it in the shell or CI environment instead.";
+  if (!apiUrlFromOperator()) {
+    return "a project .env file defines TRANSIA_API_URL, and project files never decide where your token is sent. Set it in the shell or CI environment instead.";
   }
   if (!envToken) {
     const issuer = loadCredentials()?.apiUrl ?? DEFAULT_API_URL;
     return `your saved login is only sent to ${issuer}, where it was issued. To use another server, run \`transia login\` with TRANSIA_API_URL set, or use TRANSIA_TOKEN (CI).`;
   }
-  if (!isHttpsOrigin(env)) return "TRANSIA_API_URL must be an https:// URL for signed-in requests.";
+  if (!isHttpsBase(env)) return "TRANSIA_API_URL must be an https:// URL (no query or fragment) for signed-in requests.";
   return null;
 }
 
-function isLocalhost(raw: string): boolean {
-  // Exact hostname match only. A substring check (`includes("localhost")`) is
-  // bypassable — `https://localhost.evil.com` and `https://evil.com/localhost`
-  // both contain "localhost" and would leak the bearer token to the attacker.
-  try {
-    const u = new URL(raw);
-    if (u.username || u.password) return false;
-    const host = u.hostname.toLowerCase().replace(/\.$/, "");
-    return (
-      host === "localhost" ||
-      host === "127.0.0.1" ||
-      host === "[::1]" ||
-      host === "::1"
-    );
-  } catch {
-    return false;
-  }
-}
 
 /** `envToken`: the bearer this request sends is TRANSIA_TOKEN (not a saved login). */
 function getApiUrl(authenticated: boolean, envToken = false): string {
@@ -94,7 +68,7 @@ function getApiUrl(authenticated: boolean, envToken = false): string {
         "Warning: TRANSIA_API_URL is using HTTP (not HTTPS). Your auth tokens may be sent insecurely over the network.",
       );
     }
-    return env;
+    return withoutTrailingSlash(env);
   }
   const credentials = loadCredentials();
   return credentials?.apiUrl ?? DEFAULT_API_URL;
@@ -103,7 +77,8 @@ function getApiUrl(authenticated: boolean, envToken = false): string {
 function getAuthToken(): string {
   // CI / non-interactive: a token supplied via the real environment takes
   // priority over the stored credential.
-  const envToken = process.env.TRANSIA_TOKEN;
+  // (Not one a project .env supplied: that must not swap the account in use.)
+  const envToken = operatorToken();
   if (envToken) return envToken;
 
   const credentials = loadCredentials();
@@ -130,7 +105,7 @@ export async function apiRequest<T>(
   const { method = "GET", body, auth = true, token, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
   const bearer = auth ? (token ?? getAuthToken()) : undefined;
   // The override may only receive a token from the same (real) environment.
-  const envToken = bearer !== undefined && token === undefined && bearer === process.env.TRANSIA_TOKEN;
+  const envToken = bearer !== undefined && token === undefined && bearer === operatorToken();
   const url = `${getApiUrl(auth, envToken)}${path}`;
 
   const headers: Record<string, string> = {

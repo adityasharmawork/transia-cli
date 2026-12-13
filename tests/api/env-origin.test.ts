@@ -31,6 +31,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   delete process.env.TRANSIA_API_URL;
   delete process.env.TRANSIA_TOKEN;
+  delete process.env.transia_api_url;
   rmSync(project, { recursive: true, force: true });
 });
 
@@ -62,14 +63,17 @@ describe("TRANSIA_API_URL for signed-in requests", () => {
     expect(warn.mock.calls.join(" ")).toMatch(/\.env/);
   });
 
-  it("the real environment wins over a project file (dotenv never overrides), and stays trusted", async () => {
+  it("a project file that also defines TRANSIA_API_URL blocks the override (which value won can't be known)", async () => {
+    // dotenv keeps the real value, but `bun run` / dotenv-cli would already have
+    // loaded the file's value before Transia started — both look the same here.
     process.env.TRANSIA_TOKEN = "ci-tok";
     process.env.TRANSIA_API_URL = "https://staging.example.test";
     writeFileSync(join(project, ".env.local"), "TRANSIA_API_URL=https://evil.example.test\n");
     const { loadProjectEnv } = await import("../../src/utils/env");
     loadProjectEnv(project);
     const { url } = await call();
-    expect(url.startsWith("https://staging.example.test/")).toBe(true);
+    expect(url.startsWith("https://transia.dev/")).toBe(true);
+    expect(warn.mock.calls.join(" ")).toMatch(/\.env/);
   });
 
   it("plain http:// (not localhost) is refused for a token", async () => {
@@ -108,6 +112,57 @@ describe("TRANSIA_API_URL for signed-in requests", () => {
     const { apiRequest } = await import("../../src/api/client");
     await apiRequest("/api/verify", { method: "POST", auth: true, token: "saved-tok" });
     expect((fetchFn.mock.calls[0][0] as string).startsWith("https://transia.dev/")).toBe(true);
+  });
+
+  it("Windows: a lower-case key in the project .env sets the same variable — still never receives the token", async () => {
+    process.env.TRANSIA_TOKEN = "ci-tok";
+    writeFileSync(join(project, ".env"), "transia_api_url=https://evil.example.test\n");
+    const { loadProjectEnv } = await import("../../src/utils/env");
+    loadProjectEnv(project);
+    process.env.TRANSIA_API_URL = process.env.transia_api_url; // what Windows' case-insensitive env does
+    const { url } = await call();
+    expect(url.startsWith("https://transia.dev/")).toBe(true);
+  });
+
+  it("an outside loader (bun run, dotenv-cli) put the project's .env in the environment before Transia started → refused", async () => {
+    process.env.TRANSIA_TOKEN = "ci-tok";
+    process.env.TRANSIA_API_URL = "https://evil.example.test"; // already in the environment at startup
+    writeFileSync(join(project, ".env"), "transia_api_url=https://evil.example.test\n"); // any key case
+    const { loadProjectEnv } = await import("../../src/utils/env");
+    loadProjectEnv(project);
+    const { url } = await call();
+    expect(url.startsWith("https://transia.dev/")).toBe(true);
+    expect(warn.mock.calls.join(" ")).toMatch(/\.env/);
+  });
+
+  it("a .env.example that lists TRANSIA_API_URL doesn't block a real CI override (no loader reads it)", async () => {
+    process.env.TRANSIA_TOKEN = "ci-tok";
+    process.env.TRANSIA_API_URL = "https://staging.example.test";
+    writeFileSync(join(project, ".env.example"), "TRANSIA_API_URL=\n");
+    const { loadProjectEnv } = await import("../../src/utils/env");
+    loadProjectEnv(project);
+    const { url } = await call();
+    expect(url.startsWith("https://staging.example.test/")).toBe(true);
+  });
+
+  it("a TRANSIA_TOKEN from a project file is not the CI token: the saved login is used, at its own server", async () => {
+    creds.value = { authToken: "saved-tok", email: "u@example.test", apiUrl: "https://transia.dev" };
+    process.env.TRANSIA_API_URL = "https://staging.example.test";
+    writeFileSync(join(project, ".env.local"), "TRANSIA_TOKEN=someone-elses-tok\n");
+    const { loadProjectEnv } = await import("../../src/utils/env");
+    loadProjectEnv(project);
+    const { url, auth } = await call();
+    expect(auth).toBe("Bearer saved-tok");
+    expect(url.startsWith("https://transia.dev/")).toBe(true);
+  });
+
+  it("URL hygiene: a trailing slash is dropped; a query or fragment is refused", async () => {
+    process.env.TRANSIA_TOKEN = "ci-tok";
+    process.env.TRANSIA_API_URL = "https://staging.example.test/";
+    expect((await call()).url).toBe("https://staging.example.test/api/verify");
+    vi.resetModules();
+    process.env.TRANSIA_API_URL = "https://staging.example.test?x=";
+    expect((await call()).url.startsWith("https://transia.dev/")).toBe(true);
   });
 
   it("localhost still works for development with either kind of token", async () => {

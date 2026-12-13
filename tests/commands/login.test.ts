@@ -122,6 +122,29 @@ describe("loginCommand — exit codes and polling (BS-10)", () => {
     );
   });
 
+  it("a remote TRANSIA_API_URL must be https — a login is never created over plain http", async () => {
+    process.env.TRANSIA_API_URL = "http://staging.example.test";
+    try {
+      const err = await loginCommand(FAST).catch((e) => e);
+      expect(err).toBeInstanceOf(TransiaError);
+      expect(err.code).toBe(ExitCode.CONFIG_ERROR);
+      expect(mockInit).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.TRANSIA_API_URL;
+    }
+  });
+
+  it("the saved server has no trailing slash (requests would hit //api/...)", async () => {
+    process.env.TRANSIA_API_URL = "https://staging.example.test/";
+    mockPoll.mockResolvedValue({ status: "confirmed", authToken: "new-tok", email: SAVED.email });
+    try {
+      await loginCommand(FAST);
+      expect(mockSave.mock.calls[0][0]).toMatchObject({ apiUrl: "https://staging.example.test" });
+    } finally {
+      delete process.env.TRANSIA_API_URL;
+    }
+  });
+
   it("#2 warns that TRANSIA_TOKEN overrides the saved login", async () => {
     const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     process.env.TRANSIA_TOKEN = "env-tok";

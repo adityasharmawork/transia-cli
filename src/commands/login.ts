@@ -8,6 +8,7 @@ import { isDefinitiveRejection } from "../api/auth-guard.js";
 import { recordVerification, forgetVerification } from "../state/verify-cache.js";
 import { TransiaError, ExitCode } from "../utils/errors.js";
 import { logger } from "../utils/logger.js";
+import { isHttpsBase, isLocalhost, withoutTrailingSlash } from "../api/origin.js";
 
 function openBrowser(url: string): void {
   const os = platform();
@@ -78,8 +79,16 @@ export async function loginCommand(options: LoginOptions = {}): Promise<void> {
     );
   }
 
-  const apiUrl =
-    process.env.TRANSIA_API_URL ?? "https://transia.dev";
+  // The login is saved for this server and only ever sent to it: it must be
+  // https (or local, for development).
+  const override = process.env.TRANSIA_API_URL;
+  if (override && !isHttpsBase(override) && !isLocalhost(override)) {
+    throw new TransiaError(
+      ExitCode.CONFIG_ERROR,
+      `TRANSIA_API_URL must be an https:// URL (or localhost) to log in — got "${override.slice(0, 80)}".`,
+    );
+  }
+  const apiUrl = withoutTrailingSlash(override ?? "https://transia.dev");
 
   // Create a CLI auth session
   const spinner = ora("Initializing login...").start();
