@@ -59,3 +59,15 @@ describe("mergeCatalogs", () => {
     expect(pruned.get("es")).toHaveProperty("old_text_def456");
   });
 });
+
+describe("mergeCatalogs — an empty existing value is a gap, not a translation (R13b review)", () => {
+  it("fills \"\" (e.g. left by i18next-parser) with the generated translation", async () => {
+    const { mergeCatalogs } = await import("../../src/output/merge");
+    const merged = mergeCatalogs(
+      new Map([["es", { k1: "", k2: "  ", k3: "Mano" }]]),
+      new Map([["es", { k1: "Hola", k2: "Adiós", k3: "Generado" }]]),
+      { force: false, prune: false },
+    );
+    expect(merged.get("es")).toEqual({ k1: "Hola", k2: "Adiós", k3: "Mano" });
+  });
+});

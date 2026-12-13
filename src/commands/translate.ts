@@ -1,8 +1,7 @@
 import { readFileSync, existsSync } from "node:fs";
-import { relative, resolve } from "node:path";
+import { resolve } from "node:path";
 import { readCatalogs } from "../output/reader.js";
 import { findLocaleArray } from "../setup/locale-sync.js";
-import { glob } from "glob";
 import ora from "ora";
 import chalk from "chalk";
 import {
@@ -12,12 +11,10 @@ import {
   detectDelta,
   pruneRemovedStrings,
   mergeTranslations,
-  type ExtractedString as StateExtractedString,
 } from "../state/manager.js";
-import { extractStringsFromSource } from "../parser/extractor.js";
+import { discoverSourceFiles, extractFromFiles, recoverAppliedStrings } from "../translate/live.js";
 import { createEmptyState } from "../state/schema.js";
 import { scanReferencedKeys } from "../parser/referenced-keys.js";
-import { generateKey, hashString, isGeneratedKeyFor } from "../utils/crypto.js";
 import { createProvider } from "../ai/provider.js";
 import type { AIProvider } from "../ai/provider.js";
 import { translateLocale, type EngineEntry, type LocaleOutcome } from "../translate/engine.js";
@@ -121,19 +118,7 @@ export async function translateCommand(
   try {
     // Step 1: Discover files
     const spinner = ora("Discovering source files...").start();
-
-    const files: string[] = [];
-    for (const pattern of config.include) {
-      const matched = await glob(pattern, {
-        cwd: projectRoot,
-        ignore: config.exclude,
-        absolute: true,
-      });
-      files.push(...matched);
-    }
-    // Deduplicate
-    const uniqueFiles = [...new Set(files)];
-
+    const uniqueFiles = await discoverSourceFiles(projectRoot, config);
     spinner.succeed(`Found ${uniqueFiles.length} source files`);
 
     if (uniqueFiles.length === 0) {
@@ -145,41 +130,7 @@ export async function translateCommand(
 
     // Step 2: Extract strings
     const extractSpinner = ora("Extracting translatable strings...").start();
-
-    const allExtracted = new Map<string, StateExtractedString>();
-    let parseErrors = 0;
-    const parseErrorMessages: string[] = [];
-
-    for (const file of uniqueFiles) {
-      const source = readFileSync(file, "utf-8");
-      const relativePath = relative(projectRoot, file);
-      const nextIntl = config.output.format === "next-intl";
-      const result = extractStringsFromSource(
-        source,
-        relativePath,
-        config.apply?.excludeAttributes ?? [],
-        {
-          richText: nextIntl, // rich text + ICU plurals are next-intl only
-          plural: nextIntl,
-          icu: nextIntl, // ICU escaping is next-intl only
-          includeAttributes: config.apply?.includeAttributes ?? [],
-        },
-      );
-
-      if (result.errors.length > 0) {
-        parseErrors += result.errors.length;
-        parseErrorMessages.push(...result.errors);
-      }
-
-      for (const str of result.strings) {
-        allExtracted.set(str.hash, {
-          original: str.original,
-          context: str.context,
-          source: str.source,
-        });
-      }
-    }
-
+    const { extracted: allExtracted, parseErrors, parseErrorMessages } = extractFromFiles(projectRoot, config, uniqueFiles);
     extractSpinner.succeed(
       `Extracted ${allExtracted.size} unique translatable strings` +
         (parseErrors > 0
@@ -187,65 +138,17 @@ export async function translateCommand(
           : ""),
     );
 
-    // Strings already APPLIED (the source now calls t("key")) are still live: a
-    // locale added after apply must get them too. Extraction can't see them, so
-    // recover each referenced Transia key's ENGLISH from the source catalog —
-    // after apply that is the only place the copy lives, and the user may have
-    // edited it there — falling back to state only when the catalog lacks the
-    // key. Accepted only when the key is provably generateKey(original) (R11).
-    let referencedAll: Set<string> | null = null;
-    {
-      const fromState = new Map<string, { original: string; context: string | null; source: string }>();
-      try {
-        for (const [hash, e] of Object.entries(loadState(projectRoot).strings)) {
-          fromState.set(generateKey(e.original, hash), { original: e.original, context: e.context ?? null, source: e.sources[0] ?? "(applied)" });
-        }
-      } catch {
-        // No/unreadable state (fresh clone): the source catalog covers it.
-      }
-      let sourceCatalog: Record<string, string> = {};
-      try {
-        sourceCatalog =
-          readCatalogs(resolve(projectRoot, config.output.path), config.output.format, [config.sourceLocale]).get(config.sourceLocale) ?? {};
-      } catch {
-        // An unreadable catalog is reported where it's written.
-      }
-      // Nothing Transia generated could match: skip the project-wide scan.
-      if (fromState.size > 0 || Object.keys(sourceCatalog).some((k) => isGeneratedKeyFor(k, sourceCatalog[k]))) {
-        referencedAll = await scanReferencedKeys(projectRoot);
-        let applied = 0;
-        const edited: string[] = [];
-        for (const key of referencedAll) {
-          const english = sourceCatalog[key];
-          const st = fromState.get(key);
-          let original: string;
-          if (english !== undefined) {
-            if (!isGeneratedKeyFor(key, english)) {
-              // English edited after apply: the key no longer represents this
-              // text. Never translate the stale wording, never overwrite the edit.
-              if (st) edited.push(key);
-              continue;
-            }
-            original = english;
-          } else if (st) {
-            original = st.original;
-          } else {
-            continue;
-          }
-          const hash = hashString(original);
-          if (generateKey(original, hash) !== key || allExtracted.has(hash)) continue;
-          allExtracted.set(hash, { original, context: st?.context ?? null, source: st?.source ?? `(applied) ${key}` });
-          applied++;
-        }
-        if (applied > 0) logger.debug(`Including ${applied} string(s) already applied in source (t("…") calls).`);
-        if (edited.length > 0) {
-          logger.warn(
-            `${edited.length} applied string(s) were edited in ${config.output.path}/${config.sourceLocale}.json after apply ` +
-              `(e.g. "${edited[0]}"): their keys no longer match the text, so Transia leaves them alone — not re-translated, ` +
-              "not overwritten, and not added to new locales. Update the other locale files by hand for those.",
-          );
-        }
-      }
+    // Strings already APPLIED (t("key") calls) are still live — recovered from
+    // the source catalog (see translate/live.ts).
+    const recovery = await recoverAppliedStrings(projectRoot, config, allExtracted);
+    const referencedAll = recovery.referenced;
+    if (recovery.applied > 0) logger.debug(`Including ${recovery.applied} string(s) already applied in source (t("…") calls).`);
+    if (recovery.edited.length > 0) {
+      logger.warn(
+        `${recovery.edited.length} applied string(s) were edited in ${config.output.path}/${config.sourceLocale}.json after apply ` +
+          `(e.g. "${recovery.edited[0]}"): their keys no longer match the text, so Transia leaves them alone — not re-translated, ` +
+          "not overwritten, and not added to new locales. Update the other locale files by hand for those.",
+      );
     }
 
     if (allExtracted.size === 0) {
